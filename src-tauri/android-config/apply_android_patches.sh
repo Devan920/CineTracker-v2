@@ -74,18 +74,43 @@ if "keystorePropertiesFile" in text:
     print("build.gradle.kts already patched for release signing.")
     sys.exit(0)
 
-header_snippet = """import java.io.FileInputStream
-import java.util.Properties
+lines = text.splitlines(keepends=True)
 
+# Keep all import statements strictly at the top of the Kotlin script (required by Gradle Kotlin DSL).
+last_import_idx = -1
+has_fis = False
+has_props = False
+for idx, line in enumerate(lines):
+    stripped = line.strip()
+    if stripped.startswith("import "):
+        last_import_idx = idx
+        if "java.io.FileInputStream" in stripped:
+            has_fis = True
+        if "java.util.Properties" in stripped:
+            has_props = True
+
+extra_imports = []
+if not has_fis:
+    extra_imports.append("import java.io.FileInputStream\n")
+if not has_props:
+    extra_imports.append("import java.util.Properties\n")
+
+props_loader = """
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 val keystoreProperties = Properties()
 if (keystorePropertiesFile.exists()) {
     FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
 }
-
 """
 
-text = header_snippet + text
+insert_at = last_import_idx + 1
+patched_lines = (
+    lines[:insert_at]
+    + extra_imports
+    + [props_loader]
+    + lines[insert_at:]
+)
+text = "".join(patched_lines)
 
 signing_block = """    signingConfigs {
         create("release") {
