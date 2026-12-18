@@ -1521,9 +1521,13 @@ fn parse_movie_detail_html(html: &str, listing: &ListingCandidate) -> ParsedMovi
     let hero_days = doc
         .select(&SEL_HERO_LBL)
         .next()
-        .and_then(|el| TOTAL_DAYS_RE.captures(&text_of(el)))
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse::<i32>().ok())
+        .and_then(|el| {
+            let txt = text_of(el);
+            TOTAL_DAYS_RE
+                .captures(&txt)
+                .and_then(|c| c.get(1))
+                .and_then(|m| m.as_str().parse::<i32>().ok())
+        })
         .unwrap_or(0);
 
     let mut india_net = listing.india_net_cr;
@@ -1650,10 +1654,12 @@ fn parse_movie_detail_html(html: &str, listing: &ListingCandidate) -> ParsedMovi
         .and_then(|d| d.get(0..4))
         .and_then(|y| y.parse::<i32>().ok())
         .or_else(|| {
-            doc.select(&SEL_TITLE)
-                .next()
-                .and_then(|t| YEAR_IN_TITLE_RE.find(&text_of(t)))
-                .and_then(|m| m.as_str().parse::<i32>().ok())
+            doc.select(&SEL_TITLE).next().and_then(|t| {
+                let txt = text_of(t);
+                YEAR_IN_TITLE_RE
+                    .find(&txt)
+                    .and_then(|m| m.as_str().parse::<i32>().ok())
+            })
         });
 
     let day_tables: Vec<ElementRef<'_>> = doc.select(&SEL_DAY_TABLE).collect();
