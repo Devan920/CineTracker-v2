@@ -1,0 +1,147 @@
+name: Android Signed APK Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate required signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          missing=0
+          for name in ANDROID_KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required GitHub Secret: ${name}"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Set up Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo registry & Android target builds
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK 27 & build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "${GITHUB_ENV}"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Sync version from tag into package.json & tauri.conf.json
+        run: |
+          TAG="${{ inputs.tag_name || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "RELEASE_TAG=${TAG}" >> "${GITHUB_ENV}"
+          echo "APP_VERSION=${VER}" >> "${GITHUB_ENV}"
+          python3 - "${VER}" <<'PY'
+          import json, sys
+          from pathlib import Path
+          ver = sys.argv[1]
+          for p in [Path("package.json"), Path("src-tauri/tauri.conf.json")]:
+              data = json.loads(p.read_text(encoding="utf-8"))
+              data["version"] = ver
+              p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Initialize Tauri Android project & apply OTA FileProvider patches
+        run: |
+          npx tauri android init --ci
+          bash src-tauri/android-config/apply_android_patches.sh
+
+      - name: Decode Android signing keystore into temp directory
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP}/cinetracker-release.jks"
+          printf "%s" "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_PATH}"
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          storeFile=${KEYSTORE_PATH}
+          storePassword=${KEYSTORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+
+      - name: Build signed Android release APK (ARM64 + ARMv7)
+        env:
+          # Only PUBLIC read-only Supabase keys are optionally embedded in the APK.
+          # NEVER pass SUPABASE_SERVICE_ROLE_KEY into the mobile build!
+          CINETRACKER_PUBLIC_SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          CINETRACKER_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          npx tauri android build --apk --ci --target aarch64 armv7
+
+      - name: Rename signed APK and generate SHA-256 checksum
+        run: |
+          mkdir -p release-assets
+          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*release*.apk' | grep -v 'unsigned' | head -n 1)"
+          if [ -z "${RAW_APK}" ]; then
+            echo "::error::No signed release APK found under build/outputs/apk"
+            exit 1
+          fi
+          OUT_APK="release-assets/CineTracker-${RELEASE_TAG}-android.apk"
+          cp "${RAW_APK}" "${OUT_APK}"
+          sha256sum "${OUT_APK}" > "${OUT_APK}.sha256"
+          ls -lh release-assets/
+
+      - name: Publish signed APK to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: CineTracker-v2 ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: |
+            release-assets/*.apk
+            release-assets/*.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,65 @@
+[package]
+name = "cinetracker"
+version = "1.0.0"
+description = "CineTracker-v2 — Rust & Tauri 2.0 native Android box office tracker"
+authors = ["CineTracker Engineering"]
+edition = "2021"
+rust-version = "1.80"
+default-run = "cinetracker"
+
+[lib]
+name = "cinetracker_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "cinetracker"
+path = "src/main.rs"
+
+[[bin]]
+name = "cinetracker-sync"
+path = "src/bin/sync.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls-no-provider",
+    "json",
+    "query",
+    "charset",
+    "gzip",
+    "brotli",
+    "deflate",
+    "http2",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0"
+scraper = "0.29"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+dotenvy = "0.15"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+unicode-normalization = "0.1"
+futures = "0.3"
+semver = "1"
+sha2 = "0.10"
+hex = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

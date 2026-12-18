@@ -1,0 +1,66 @@
+name: Box Office Live Data Sync (Rust -> Supabase)
+
+on:
+  schedule:
+    # Run every 2 hours (UTC) so Android clients always read fresh Supabase data
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Scrape and validate without writing to Supabase"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      languages:
+        description: "Comma-separated languages to scrape"
+        required: false
+        default: "Pan-India,Malayalam,Tamil"
+        type: string
+
+concurrency:
+  group: cinetracker-data-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync-supabase:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Run Rust Sacnilk scraper & Supabase upsert
+        working-directory: ./src-tauri
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
+          SYNC_LANGUAGES: ${{ inputs.languages || 'Pan-India,Malayalam,Tamil' }}
+          SCRAPE_MAX_MOVIES: "28"
+          SCRAPE_CONCURRENCY: "3"
+          SCRAPE_MIN_DELAY_MS: "350"
+          RUST_LOG: info
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            cargo run --release --bin cinetracker-sync -- --dry-run
+          else
+            if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY}" ]; then
+              echo "::error::SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY secrets must be set."
+              exit 1
+            fi
+            cargo run --release --bin cinetracker-sync
+          fi

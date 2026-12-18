@@ -1,95 +1,104 @@
-# CineTracker — Indian & Malayalam Box Office Monorepo
+# CineTracker-v2 — Native Android Box Office App (Rust + Tauri 2.0)
 
-A clean monorepo separating the Python Box Office Data Engine (`/scraper`) and the Real-Time React + TypeScript PWA (`/web`), backed by Supabase (`movies` & `daily_collections`) and scheduled via GitHub Actions (`.github/workflows/scrape_pipeline.yml`).
+**CineTracker-v2** is an exclusively native **Android mobile application** powered by **Rust & Tauri 2.0 Mobile**, built for real-time Indian theatrical box office tracking (**Malayalam**, **Tamil**, and **Pan-India** releases), **Supabase** cloud sync, offline-first local caching, and automated **OTA signed APK delivery** via GitHub Releases.
+
+> The standalone website (`web/`), FastAPI server (`api/`), and Docker hosting configs have been permanently retired.
+
+---
+
+## Download Latest Android APK
+
+Get the latest signed release APK directly from GitHub Releases:
+- **https://github.com/Devan920/CineTracker-v2/releases**
+
+The app automatically checks GitHub Releases on launch (and via **Settings → Check for Updates**), displays the changelog, verifies the SHA-256 digest when provided, downloads the `.apk` with live progress, and launches the Android package installer intent via `FileProvider`.
+
+---
+
+## Architecture Overview
 
 ```text
 .
-├── .github/workflows/scrape_pipeline.yml   # Hourly automated scrape & sync
-├── api/                                    # FastAPI orchestrator & cached REST API
-│   ├── main.py                             # /health, /api/scrape/*, /api/movies
-│   ├── Dockerfile                          # Koyeb/Render production container
-│   └── requirements.txt
-├── scraper/                                # Python scraping, reconciliation & Supabase sync engine
-│   ├── config/                             # settings.py & sources.yaml
-│   ├── database/                           # schema.sql & supabase_sync.py
-│   ├── enrichment/                         # tmdb_client.py + JSON cache
-│   ├── scrapers/                           # BaseScraper, Sacnilk, Koimoi, XTracker, Aggregator
-│   ├── tests/                              # pytest unit tests
-│   ├── utils/                              # currency_parser, tweet_parser, title_matcher, models
-│   ├── main.py                             # CLI entry point
-│   └── requirements.txt
-└── web/                                    # React 18 + TypeScript + Vite + Tailwind PWA
-    ├── public/icons/                       # PWA icons
-    ├── src/                                # Supabase Realtime UI, Recharts, Compare, /admin
-    ├── index.html
-    ├── package.json
-    └── vite.config.ts
+├── .github/workflows/
+│   ├── android_release.yml         # Push tag v* -> Build signed APK (ARM64 + ARMv7) -> GitHub Release
+│   ├── data_sync.yml               # Every 2h cron -> Rust Sacnilk scraper -> Supabase upsert
+│   └── scrape_pipeline.yml         # Preserved legacy Python scheduled workflow
+├── src/                            # Mobile-first dark UI (React + TypeScript + Tailwind, safe-area insets)
+│   ├── App.tsx                     # Sticky header, pull-to-refresh, language chips, search, bottom nav
+│   └── components/                 # MovieCard (mini trend sparkline), MovieDetailSheet, UpdateModal, SettingsSheet, SyncStatusSheet
+├── src-tauri/
+│   ├── Cargo.toml                  # rustls+ring+webpki-roots (Android/Linux/Windows safe, no OpenSSL/CMake)
+│   ├── tauri.conf.json             # App ID: com.cinetracker.app, CSP for Supabase & GitHub Releases
+│   ├── android-config/             # REQUEST_INSTALL_PACKAGES, FileProvider XML, ApkInstaller.kt, patch script
+│   └── src/
+│       ├── lib.rs                  # Tauri 2.0 mobile entry point, startup hydration, auto-refresh loop, OTA check
+│       ├── bin/sync.rs             # Headless CLI binary executed by .github/workflows/data_sync.yml
+│       ├── models.rs               # Strongly typed serde structs
+│       ├── scraper.rs              # Async reqwest + scraper (UA rotation, backoff retries, rate limiting, quicknews merge)
+│       ├── supabase.rs             # Read-only anon client for APK + service_role upsert client for CI/CLI
+│       ├── cache.rs                # Atomic offline-first local JSON snapshot cache
+│       ├── updater.rs              # GitHub Releases semver check, streaming APK download, SHA-256 check, JNI installer trigger
+│       ├── tls.rs                  # Pure-Rust rustls + ring TLS client builder
+│       ├── normalizer.rs           # Crores/lakhs, occupancy, dates, verdicts, slugs & UTC/IST timestamps
+│       ├── config.rs               # Security-separated public anon vs runtime-only service_role env config
+│       ├── error.rs                # Typed AppError + structured UiError
+│       └── commands.rs             # IPC: get_box_office_data, sync_now, check_for_update, download_and_install_update, get_last_updated
+└── supabase/
+    └── migrations/
+        └── 002_mobile_sync_and_rls.sql  # Complete tables, indexes, UTC/IST stamps & read-only anon RLS
 ```
 
----
-
-## 1. Database Setup (Supabase)
-
-Run [`scraper/database/schema.sql`](scraper/database/schema.sql) in your Supabase SQL Editor. It provisions:
-- `public.movies` & `public.daily_collections` tables, indexes, and `set_updated_at()` triggers
-- Row Level Security policies (`anon`/`authenticated` read, `authenticated` admin overrides, `service_role` scraper sync)
-- `supabase_realtime` publication membership for `public.movies`
+### Security Model
+- **Distributed Android APKs never contain `SUPABASE_SERVICE_ROLE_KEY`.** Release builds only embed the optional public read-only `SUPABASE_URL` + `SUPABASE_ANON_KEY` (governed by strict read-only column-level RLS policies excluding `source_urls`).
+- All privileged Supabase writes (`on_conflict=movie_slug` upserts) run in **`.github/workflows/data_sync.yml`** (or local dev CLI) using `SUPABASE_SERVICE_ROLE_KEY` from GitHub Secrets.
+- On-device **Sync Now** pulls fresh cloud rows first when read-only Supabase is configured and gracefully falls back to direct on-device Sacnilk scraping + offline cache whenever needed.
 
 ---
 
-## 2. Running `/api` (FastAPI Backend)
+## Required GitHub Repository Secrets
 
-```bash
-pip install -r api/requirements.txt
+Add these under **GitHub Repo → Settings → Secrets and variables → Actions**:
 
-# Start FastAPI dev server from repo root
-uvicorn api.main:app --reload --port 8000
-```
+| Secret | Used By | Purpose |
+| --- | --- | --- |
+| `SUPABASE_URL` | `data_sync.yml`, `android_release.yml` | Supabase project URL (`https://<id>.supabase.co`) |
+| `SUPABASE_ANON_KEY` | `android_release.yml` | Public read-only anon key baked into APK (`CINETRACKER_PUBLIC_SUPABASE_ANON_KEY`) |
+| `SUPABASE_SERVICE_ROLE_KEY` | `data_sync.yml` | Privileged write key for CI upserts (**never baked into APK**) |
+| `ANDROID_KEYSTORE_BASE64` | `android_release.yml` | Base64-encoded `.jks` release signing keystore |
+| `KEYSTORE_PASSWORD` | `android_release.yml` | Password for the `.jks` keystore |
+| `KEY_ALIAS` | `android_release.yml` | Key alias inside the keystore |
+| `KEY_PASSWORD` | `android_release.yml` | Password for the signing key alias |
 
-- `GET /health` — Server uptime, scraper state (`idle` / `running`), and `last_run_at`
-- `POST /api/scrape/trigger` — Authenticated background scrape trigger (accepts Supabase Admin JWT or `ADMIN_API_SECRET`)
-- `GET /api/scrape/status` — Live job state, `last_run_report.json` summary, and recent logs
-- `GET /api/movies` — TTL-cached Supabase query endpoint (`?language=...&verdict=...`)
-- Deployable to Koyeb or Render directly with [`api/Dockerfile`](api/Dockerfile).
-
----
-
-## 3. Running `/scraper` (Python Data Engine)
-
-```bash
-cd scraper
-cp .env.example .env   # Fill SUPABASE_URL, SUPABASE_KEY (service_role), TMDB_API_KEY
-
-python -m venv venv
-# Windows: venv\Scripts\activate  |  macOS/Linux: source venv/bin/activate
-pip install -r requirements.txt
-python -m playwright install chromium
-
-# Dry-run without writing to Supabase
-python main.py --dry-run --lang malayalam --limit 10
-
-# Live sync (or from repo root: python scraper/main.py)
-python main.py
-
-# Unit tests
-python -m pytest -v
-```
+*(Generate an Android release keystore once with `keytool -genkeypair -v -keystore cinetracker-release.jks -alias cinetracker -keyalg RSA -keysize 2048 -validity 10000` and encode to Base64 with `[Convert]::ToBase64String([IO.File]::ReadAllBytes("cinetracker-release.jks"))` on PowerShell or `base64 -w0 cinetracker-release.jks` on Linux/macOS.)*
 
 ---
 
-## 4. Running `/web` (React + Vite PWA)
+## Supabase SQL Setup
 
-```bash
-cd web
-cp .env.example .env   # Fill VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY, VITE_TMDB_API_KEY, VITE_API_BASE_URL
+Run [`supabase/migrations/002_mobile_sync_and_rls.sql`](supabase/migrations/002_mobile_sync_and_rls.sql) in the **Supabase SQL Editor**. It is idempotent and provisions `movies`, `daily_collections`, `sync_runs`, indexes, `last_updated` (UTC) + `last_updated_ist` (IST), triggers, and hardened read-only `anon` RLS policies.
 
+---
+
+## Local Verification & Release Commands
+
+```powershell
+# 1. Install minimal mobile UI dependencies & verify TypeScript/Vite build
 npm install
-npm run dev            # Start local dev server
-npm run build          # TypeScript check (tsc -b) + production Vite & PWA build
-npm run preview        # Preview production dist/ bundle
-```
+npm run build
 
-### Frontend Routes
-- `/` — Trending Hero Spotlight, Language Filter Pills, Live Movie Grid, and Deep-Dive Analytics Modal (Day-by-Day Chart, India vs. Overseas Donut, ROI Meter, PNG Report Card).
-- `/compare` — Side-by-side milestone comparison (`Day 1`, `Weekend 1`, `Week 1`) and overlaid trajectory chart for any 2 movies.
-- `/admin` — Supabase Auth-protected Admin Override Console with conflict highlighting (`variance_flag`), financial column editor, `manual_override` lock toggle, and TMDB-assisted manual movie creation.
+# 2. Run Rust unit tests & dry-run headless scraper (requires MSVC Build Tools on Windows)
+cd src-tauri
+cargo test
+cargo run --bin cinetracker-sync -- --dry-run
+cd ..
+
+# 3. Optional local Android build (requires Android SDK, NDK 27, Java 17, Android Rust targets)
+rustup target add aarch64-linux-android armv7-linux-androideabi
+npx tauri android init --ci
+bash src-tauri/android-config/apply_android_patches.sh
+npx tauri android build --apk --ci --target aarch64 armv7
+
+# 4. Tag & publish the first v1.0.0 signed APK via GitHub Actions
+git tag v1.0.0
+git push origin main --tags
+```

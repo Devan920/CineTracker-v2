@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Idempotently applies CineTracker's Android OTA APK installer permissions,
+# FileProvider, Kotlin helper, and release signing configuration to the
+# Tauri-generated Android project (`src-tauri/gen/android`).
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ANDROID_DIR="${SCRIPT_DIR}/../gen/android"
+APP_MAIN="${ANDROID_DIR}/app/src/main"
+MANIFEST="${APP_MAIN}/AndroidManifest.xml"
+GRADLE_FILE="${ANDROID_DIR}/app/build.gradle.kts"
+
+if [ ! -f "${MANIFEST}" ]; then
+  echo "Error: ${MANIFEST} not found. Run 'npx tauri android init' first." >&2
+  exit 1
+fi
+
+# 1. Copy scoped FileProvider paths and Kotlin ApkInstaller helper
+mkdir -p "${APP_MAIN}/res/xml" "${APP_MAIN}/java/com/cinetracker/app"
+cp "${SCRIPT_DIR}/file_paths.xml" "${APP_MAIN}/res/xml/file_paths.xml"
+cp "${SCRIPT_DIR}/ApkInstaller.kt" "${APP_MAIN}/java/com/cinetracker/app/ApkInstaller.kt"
+
+# 2. Patch AndroidManifest.xml with REQUEST_INSTALL_PACKAGES + FileProvider (idempotent)
+python3 - "${MANIFEST}" <<'PY'
+import sys
+from pathlib import Path
+
+manifest_path = Path(sys.argv[1])
+text = manifest_path.read_text(encoding="utf-8")
+
+if "android.permission.INTERNET" not in text:
+    text = text.replace(
+        "<application",
+        '    <uses-permission android:name="android.permission.INTERNET" />\n\n    <application',
+        1,
+    )
+
+if "android.permission.REQUEST_INSTALL_PACKAGES" not in text:
+    text = text.replace(
+        "<application",
+        '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n\n    <application',
+        1,
+    )
+
+provider_block = """
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>"""
+
+if "androidx.core.content.FileProvider" not in text:
+    text = text.replace("</application>", provider_block, 1)
+
+manifest_path.write_text(text, encoding="utf-8")
+print("Patched AndroidManifest.xml successfully.")
+PY
+
+# 3. Patch app/build.gradle.kts to load optional keystore.properties for release signing
+python3 - "${GRADLE_FILE}" <<'PY'
+import sys
+from pathlib import Path
+
+gradle_path = Path(sys.argv[1])
+text = gradle_path.read_text(encoding="utf-8")
+
+if "keystorePropertiesFile" in text:
+    print("build.gradle.kts already patched for release signing.")
+    sys.exit(0)
+
+header_snippet = """import java.io.FileInputStream
+import java.util.Properties
+
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties()
+if (keystorePropertiesFile.exists()) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+}
+
+"""
+
+text = header_snippet + text
+
+signing_block = """    signingConfigs {
+        create("release") {
+            val sf = keystoreProperties.getProperty("storeFile")
+            if (!sf.isNullOrBlank()) {
+                storeFile = file(sf)
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
+    buildTypes {"""
+
+if 'create("release")' not in text and "buildTypes {" in text:
+    text = text.replace("    buildTypes {", signing_block, 1)
+
+release_marker = 'getByName("release") {'
+if release_marker in text and "signingConfig =" not in text:
+    text = text.replace(
+        release_marker,
+        release_marker + '\n            if (keystorePropertiesFile.exists()) {\n                signingConfig = signingConfigs.getByName("release")\n            }',
+        1,
+    )
+
+gradle_path.write_text(text, encoding="utf-8")
+print("Patched build.gradle.kts for release keystore signing.")
+PY

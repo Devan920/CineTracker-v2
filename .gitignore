@@ -2,13 +2,29 @@
 .env
 .env.*
 !.env.example
-api/.env
+src-tauri/.env
 scraper/.env
-web/.env
 .env.local
 .env.*.local
 
-# Python artifacts
+# Android signing secrets & generated build outputs
+*.jks
+*.keystore
+keystore.properties
+src-tauri/gen/
+release-assets/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+target/
+
+# Mobile UI build artifacts
+node_modules/
+dist/
+dist-ssr/
+*.tsbuildinfo
+
+# Python legacy workflow artifacts (.github/workflows/scrape_pipeline.yml)
 __pycache__/
 *.py[cod]
 *$py.class
@@ -16,27 +32,12 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
-
-# Node / Vite artifacts
-node_modules/
-dist/
-dist-ssr/
-dev-dist/
-*.tsbuildinfo
-
-# Mobile / Android / iOS build artifacts
-android/
-ios/
-*.apk
-*.aab
-*.ipa
-
-# Runtime logs & local cache
-logs/
 scraper/logs/
 scraper/cache/*.json
 
-# OS / IDE
+# Logs & OS / IDE files
+logs/
+*.log
 .DS_Store
 Thumbs.db
 .vscode/
