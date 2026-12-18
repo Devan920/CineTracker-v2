@@ -44,6 +44,10 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
 
+      - name: Run Rust unit tests
+        working-directory: ./src-tauri
+        run: cargo test --lib
+
       - name: Run Rust Sacnilk scraper & Supabase upsert
         working-directory: ./src-tauri
         env:

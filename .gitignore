@@ -13,6 +13,8 @@ scraper/.env
 keystore.properties
 src-tauri/gen/
 release-assets/
+*.apk
+*.sha256
 
 # Rust / Tauri build artifacts
 src-tauri/target/

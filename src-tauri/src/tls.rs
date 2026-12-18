@@ -15,6 +15,8 @@ static TLS_CONFIG: LazyLock<ClientConfig> = LazyLock::new(|| {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
+    // Explicitly use `ring` to keep Android NDK cross-compilation simple and free of CMake/aws-lc-sys.
+    #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
     ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

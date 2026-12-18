@@ -71,3 +71,43 @@ async fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> AppRe
     tokio::fs::rename(&tmp_path, path).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn atomic_round_trip_and_corrupt_recovery() {
+        let dir =
+            std::env::temp_dir().join(format!("cinetracker-cache-test-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let cache = LocalCache::new(dir.clone());
+
+        // Missing file loads empty default without error.
+        assert!(cache.load_snapshot().await.movies.is_empty());
+
+        let snap = LocalCacheSnapshot {
+            movies: Vec::new(),
+            last_updated: Some("2026-12-18T18:00:00Z".into()),
+            last_updated_ist: Some("18 Dec 2026, 11:30 PM IST".into()),
+            last_report: None,
+        };
+        cache
+            .save_snapshot(&snap)
+            .await
+            .expect("save should succeed");
+        let loaded = cache.load_snapshot().await;
+        assert_eq!(
+            loaded.last_updated_ist.as_deref(),
+            Some("18 Dec 2026, 11:30 PM IST")
+        );
+
+        // Corrupted JSON recovers gracefully to empty default.
+        tokio::fs::write(cache.cache_path(), "{corrupt json")
+            .await
+            .expect("write corrupt");
+        assert!(cache.load_snapshot().await.last_updated.is_none());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+}

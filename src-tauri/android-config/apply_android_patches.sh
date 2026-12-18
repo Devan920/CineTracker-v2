@@ -140,3 +140,32 @@ if release_marker in text and "signingConfig =" not in text:
 gradle_path.write_text(text, encoding="utf-8")
 print("Patched build.gradle.kts for release keystore signing.")
 PY
+
+# 4. Polish Android dark obsidian status bar & navigation bar colors (#090A0F)
+for THEME_FILE in "${APP_MAIN}/res/values/themes.xml" "${APP_MAIN}/res/values-night/themes.xml"; do
+  if [ -f "${THEME_FILE}" ]; then
+    python3 - "${THEME_FILE}" <<'PY'
+import sys
+from pathlib import Path
+
+theme_path = Path(sys.argv[1])
+text = theme_path.read_text(encoding="utf-8")
+if "cinetracker_dark_bars" in text:
+    print(f"{theme_path.name} already patched for dark system bars.")
+    sys.exit(0)
+
+items = """        <!-- cinetracker_dark_bars -->
+        <item name="android:windowBackground">#090A0F</item>
+        <item name="android:statusBarColor">#090A0F</item>
+        <item name="android:navigationBarColor">#090A0F</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>"""
+
+if "</style>" in text:
+    text = text.replace("</style>", items, 1)
+    theme_path.write_text(text, encoding="utf-8")
+    print(f"Patched {theme_path} with obsidian dark system bars.")
+PY
+  fi
+done

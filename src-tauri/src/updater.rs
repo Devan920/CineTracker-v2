@@ -384,4 +384,11 @@ mod tests {
             "CineTracker_v1.0.1.apk"
         );
     }
+
+    #[test]
+    fn handles_prerelease_semver_ordering() {
+        let alpha = parse_semver("v1.0.1-alpha.1").unwrap();
+        let stable = parse_semver("v1.0.1").unwrap();
+        assert!(stable > alpha);
+    }
 }

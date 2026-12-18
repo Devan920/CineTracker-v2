@@ -1713,15 +1713,10 @@ fn parse_movie_detail_html(html: &str, listing: &ListingCandidate) -> ParsedMovi
         }
     }
 
-    let effective_lang = if (listing.language.is_empty()
-        || listing.language.eq_ignore_ascii_case("pan-india"))
-        && detected_lang.is_some()
-    {
-        detected_lang.clone().unwrap()
+    let effective_lang = if let Some(ref lang) = detected_lang {
+        lang.clone()
     } else {
-        detected_lang
-            .clone()
-            .unwrap_or_else(|| listing.language.clone())
+        listing.language.clone()
     };
 
     let poster_url = extract_poster_url(&doc, &listing.detail_url);
@@ -1945,5 +1940,86 @@ mod tests {
             detail.poster_url.as_deref(),
             Some("https://img.example.com/poster.jpg")
         );
+    }
+
+    #[test]
+    fn merges_quicknews_without_losing_higher_totals() {
+        let mut detail = ParsedMovieDetail {
+            title: "Test Film".into(),
+            language: "Malayalam".into(),
+            original_language: Some("Malayalam".into()),
+            release_date: Some("2026-12-10".into()),
+            release_year: Some(2026),
+            budget_cr: None,
+            india_net_cr: 12.0,
+            india_gross_cr: Some(14.0),
+            overseas_cr: Some(5.0),
+            worldwide_gross_cr: Some(19.0),
+            verdict: None,
+            day_count: 1,
+            max_day_seen: 1,
+            daily_breakdown: vec![DailyCollectionEntry {
+                day: 1,
+                date: Some("2026-12-10".into()),
+                india_net_cr: 12.0,
+                change_pct: None,
+                shows: None,
+                occupancy_pct: None,
+            }],
+            cast_summary: None,
+            poster_url: None,
+            quicknews_url: None,
+            detail_url: format!("{SACNILK_BASE_URL}/movie/Test_Film"),
+            source_url: SACNILK_BASE_URL.into(),
+        };
+        let qn = ParsedQuicknews {
+            daily_breakdown: vec![
+                DailyCollectionEntry {
+                    day: 1,
+                    date: Some("2026-12-10".into()),
+                    india_net_cr: 10.0, // Lower stale value must not overwrite 12.0
+                    change_pct: None,
+                    shows: Some(1200),
+                    occupancy_pct: Some(55.0),
+                },
+                DailyCollectionEntry {
+                    day: 2,
+                    date: Some("2026-12-11".into()),
+                    india_net_cr: 4.5,
+                    change_pct: Some(-62.5),
+                    shows: Some(1150),
+                    occupancy_pct: Some(41.2),
+                },
+            ],
+            india_net_cr: Some(16.5),
+            india_gross_cr: Some(19.2),
+            max_day_seen: 2,
+            detected_language: Some("Malayalam".into()),
+            release_date: None,
+        };
+        merge_quicknews(
+            &mut detail,
+            &qn,
+            "https://www.sacnilk.com/quicknews/Test_Film_Day_2",
+        );
+        assert_eq!(detail.india_net_cr, 16.5);
+        assert_eq!(detail.worldwide_gross_cr, Some(24.2));
+        assert_eq!(detail.day_count, 2);
+        assert_eq!(detail.daily_breakdown.len(), 2);
+        assert_eq!(detail.daily_breakdown[0].india_net_cr, 12.0);
+        assert_eq!(detail.daily_breakdown[0].occupancy_pct, Some(55.0));
+        assert_eq!(detail.daily_breakdown[1].shows, Some(1150));
+    }
+
+    #[test]
+    fn handles_malformed_or_empty_html_gracefully() {
+        assert!(parse_listings_html("", "Pan-India", SACNILK_BASE_URL).is_empty());
+        assert!(
+            parse_listings_html("<html><body><div>broken", "Malayalam", SACNILK_BASE_URL)
+                .is_empty()
+        );
+        let qn = parse_quicknews_html("not valid html at all", None, None);
+        assert!(qn.daily_breakdown.is_empty());
+        assert_eq!(qn.max_day_seen, 0);
     }
 }

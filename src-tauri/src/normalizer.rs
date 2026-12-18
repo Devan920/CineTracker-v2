@@ -469,4 +469,17 @@ mod tests {
             "vikram-and-vedha-tamil"
         );
     }
+
+    #[test]
+    fn formats_utc_to_ist_accurately() {
+        assert_eq!(
+            format_utc_to_ist("2026-12-18T18:00:00Z"),
+            Some("18 Dec 2026, 11:30 PM IST".to_string())
+        );
+        assert_eq!(
+            format_utc_to_ist("2026-12-18T20:15:00Z"),
+            Some("19 Dec 2026, 01:45 AM IST".to_string())
+        );
+        assert_eq!(format_utc_to_ist("invalid-date"), None);
+    }
 }
