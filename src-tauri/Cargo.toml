@@ -11,19 +11,24 @@ default-run = "cinetracker"
 name = "cinetracker_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = ["app"]
+app = ["dep:tauri", "dep:tauri-build"]
+
 [[bin]]
 name = "cinetracker"
 path = "src/main.rs"
+required-features = ["app"]
 
 [[bin]]
 name = "cinetracker-sync"
 path = "src/bin/sync.rs"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = [], optional = true }
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
     "json",

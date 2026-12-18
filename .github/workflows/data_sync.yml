@@ -44,9 +44,9 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
 
-      - name: Run Rust unit tests
+      - name: Run Rust unit tests (headless, no GUI deps)
         working-directory: ./src-tauri
-        run: cargo test --lib
+        run: cargo test --lib --no-default-features
 
       - name: Run Rust Sacnilk scraper & Supabase upsert
         working-directory: ./src-tauri
@@ -60,11 +60,11 @@ jobs:
           RUST_LOG: info
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            cargo run --release --bin cinetracker-sync -- --dry-run
+            cargo run --release --no-default-features --bin cinetracker-sync -- --dry-run
           else
             if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY}" ]; then
               echo "::error::SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY secrets must be set."
               exit 1
             fi
-            cargo run --release --bin cinetracker-sync
+            cargo run --release --no-default-features --bin cinetracker-sync
           fi
