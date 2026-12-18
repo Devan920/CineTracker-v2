@@ -186,7 +186,6 @@ struct ParsedMovieDetail {
     poster_url: Option<String>,
     quicknews_url: Option<String>,
     detail_url: String,
-    source_url: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -723,7 +722,6 @@ fn detail_from_listing(item: &ListingCandidate) -> ParsedMovieDetail {
         poster_url: None,
         quicknews_url: item.quicknews_url.clone(),
         detail_url: item.detail_url.clone(),
-        source_url: item.source_url.clone(),
     }
 }
 
@@ -1740,7 +1738,6 @@ fn parse_movie_detail_html(html: &str, listing: &ListingCandidate) -> ParsedMovi
         poster_url,
         quicknews_url,
         detail_url: listing.detail_url.clone(),
-        source_url: listing.source_url.clone(),
     }
 }
 
@@ -1970,7 +1967,6 @@ mod tests {
             poster_url: None,
             quicknews_url: None,
             detail_url: format!("{SACNILK_BASE_URL}/movie/Test_Film"),
-            source_url: SACNILK_BASE_URL.into(),
         };
         let qn = ParsedQuicknews {
             daily_breakdown: vec![

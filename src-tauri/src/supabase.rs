@@ -28,8 +28,8 @@ const LOCKED_FINANCIAL_FIELDS: &[&str] = &[
 /// Optional additive columns introduced in `supabase/migrations/002_mobile_sync_and_rls.sql`.
 /// If absent in an older database schema, the client drops them gracefully instead of failing.
 const OPTIONAL_COLUMNS: &[&str] = &[
-    "last_updated",
     "last_updated_ist",
+    "last_updated",
     "latest_occupancy_pct",
     "latest_shows",
     "trailer_youtube_id",
