@@ -136,15 +136,53 @@ impl AppState {
     }
 }
 
+/// Extract the chronologically newest `(utc_iso, ist_display)` timestamp pair from movies.
+/// Never sorts formatted IST strings alphabetically (`"28 Nov"` would wrongly beat `"18 Dec"`).
+pub fn latest_timestamp_from_movies(movies: &[MovieRecord]) -> Option<(String, String)> {
+    let mut best: Option<(
+        chrono::DateTime<chrono::FixedOffset>,
+        String,
+        Option<String>,
+    )> = None;
+    for m in movies {
+        let candidate_utc = m
+            .last_updated
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&m.last_scraped_at);
+        if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(candidate_utc) {
+            let replace = best
+                .as_ref()
+                .map(|(cur, _, _)| parsed > *cur)
+                .unwrap_or(true);
+            if replace {
+                best = Some((
+                    parsed,
+                    candidate_utc.to_string(),
+                    m.last_updated_ist.clone(),
+                ));
+            }
+        }
+    }
+    best.map(|(_, utc, ist_opt)| {
+        let ist = ist_opt
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| format_utc_to_ist(&utc))
+            .unwrap_or_else(|| utc.clone());
+        (utc, ist)
+    })
+}
+
 /// Fast cloud refresh from Supabase PostgREST (used on startup and background interval).
 pub async fn refresh_from_supabase(
     app: &AppHandle,
     state: &AppState,
     trigger_mode: &str,
+    emit_events: bool,
 ) -> Result<usize, AppError> {
     let whitelabel = state.inner.read().await.settings.whitelabel_sources;
     let sb = SupabaseClient::for_read(&state.config, whitelabel)?;
-    let movies = sb.fetch_movies(120).await?;
+    let mut movies = sb.fetch_movies(120).await?;
 
     if movies.is_empty() {
         state
@@ -158,22 +196,42 @@ pub async fn refresh_from_supabase(
         return Ok(0);
     }
 
+    // Defensive dedup & deterministic sort by day and worldwide gross desc.
+    let mut seen = std::collections::HashSet::new();
+    movies.retain(|m| !m.movie_slug.is_empty() && seen.insert(m.movie_slug.clone()));
+    for m in &mut movies {
+        let mut by_day = std::collections::BTreeMap::new();
+        for entry in m.daily_breakdown.drain(..) {
+            if entry.day < 0 {
+                continue;
+            }
+            by_day
+                .entry(entry.day)
+                .and_modify(|cur: &mut crate::models::DailyCollectionEntry| {
+                    if entry.india_net_cr > cur.india_net_cr {
+                        *cur = entry.clone();
+                    }
+                })
+                .or_insert(entry);
+        }
+        m.daily_breakdown = by_day.into_values().collect();
+    }
+    movies.sort_by(|a, b| {
+        let aw = a
+            .worldwide_gross_cr
+            .or(a.india_gross_cr)
+            .unwrap_or(a.india_net_cr);
+        let bw = b
+            .worldwide_gross_cr
+            .or(b.india_gross_cr)
+            .unwrap_or(b.india_net_cr);
+        bw.total_cmp(&aw)
+            .then_with(|| b.day_count.cmp(&a.day_count))
+    });
+
     let (now_utc, now_ist) = now_utc_and_ist();
-    let newest_utc = movies
-        .iter()
-        .filter_map(|m| {
-            m.last_updated
-                .clone()
-                .or_else(|| Some(m.last_scraped_at.clone()))
-        })
-        .max()
-        .unwrap_or(now_utc);
-    let newest_ist = movies
-        .iter()
-        .filter_map(|m| m.last_updated_ist.clone())
-        .max()
-        .or_else(|| format_utc_to_ist(&newest_utc))
-        .unwrap_or(now_ist);
+    let (newest_utc, newest_ist) =
+        latest_timestamp_from_movies(&movies).unwrap_or((now_utc, now_ist));
 
     let count = movies.len();
     let existing_report = state.inner.read().await.last_report.clone();
@@ -189,9 +247,11 @@ pub async fn refresh_from_supabase(
             format!("Refreshed {count} live movies from Supabase ({trigger_mode})"),
         )
         .await;
-    let snapshot = state.snapshot().await;
-    let _ = app.emit("data://updated", &snapshot);
-    let _ = app.emit("sync://complete", &snapshot);
+    if emit_events {
+        let snapshot = state.snapshot().await;
+        let _ = app.emit("data://updated", &snapshot);
+        let _ = app.emit("sync://complete", &snapshot);
+    }
     Ok(count)
 }
 
@@ -229,7 +289,7 @@ pub async fn execute_sync(
                 1,
                 15,
             );
-            match refresh_from_supabase(&app, &state, trigger_mode).await {
+            match refresh_from_supabase(&app, &state, trigger_mode, false).await {
                 Ok(n) if n > 0 => {
                     let (finished_at, finished_at_ist) = now_utc_and_ist();
                     let report = SyncReport {
@@ -474,6 +534,12 @@ pub async fn execute_sync(
             AppState::emit_progress(&app, "idle", "Sync cancelled", 0, 1, 0);
         }
         Err(err) => {
+            {
+                let mut guard = state.inner.write().await;
+                if !guard.movies.is_empty() {
+                    guard.is_offline_cache = true;
+                }
+            }
             state
                 .push_log(&app, "error", "sync", format!("Sync failed: {err}"))
                 .await;
@@ -522,9 +588,11 @@ pub async fn check_for_update(state: State<'_, AppState>) -> Result<UpdateInfo, 
     let info = updater::check_latest_release()
         .await
         .map_err(UiError::from)?;
-    if info.available {
-        state.inner.write().await.pending_update = Some(info.clone());
-    }
+    state.inner.write().await.pending_update = if info.available {
+        Some(info.clone())
+    } else {
+        None
+    };
     Ok(info)
 }
 
@@ -600,4 +668,55 @@ pub async fn update_settings(
         .map_err(UiError::from)?;
 
     Ok(state.snapshot().await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_chronologically_newest_ist_timestamp() {
+        let m_old = MovieRecord {
+            id: None,
+            movie_slug: "old".into(),
+            title: "Old".into(),
+            language: "Malayalam".into(),
+            original_language: None,
+            release_date: None,
+            tmdb_id: None,
+            poster_url: None,
+            backdrop_url: None,
+            trailer_youtube_id: None,
+            director: None,
+            synopsis: None,
+            cast_summary: None,
+            budget_cr: None,
+            india_net_cr: 1.0,
+            india_gross_cr: None,
+            overseas_cr: None,
+            worldwide_gross_cr: Some(2.0),
+            verdict: None,
+            day_count: 1,
+            daily_breakdown: vec![],
+            primary_source: "cinetracker_bo".into(),
+            source_urls: vec![],
+            variance_flag: false,
+            manual_override: false,
+            latest_shows: None,
+            latest_occupancy_pct: None,
+            last_scraped_at: "2026-11-28T05:00:00Z".into(),
+            last_updated: Some("2026-11-28T05:00:00Z".into()),
+            // Alphabetically "28 Nov..." > "19 Dec..."!
+            last_updated_ist: Some("28 Nov 2026, 10:30 AM IST".into()),
+        };
+        let mut m_new = m_old.clone();
+        m_new.movie_slug = "new".into();
+        m_new.last_scraped_at = "2026-12-19T05:30:00Z".into();
+        m_new.last_updated = Some("2026-12-19T05:30:00Z".into());
+        m_new.last_updated_ist = Some("19 Dec 2026, 11:00 AM IST".into());
+
+        let (utc, ist) = latest_timestamp_from_movies(&[m_old, m_new]).expect("should find newest");
+        assert_eq!(utc, "2026-12-19T05:30:00Z");
+        assert_eq!(ist, "19 Dec 2026, 11:00 AM IST");
+    }
 }

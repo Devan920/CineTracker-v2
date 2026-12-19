@@ -1,11 +1,39 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn null_to_primary_source<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_primary_source))
+}
+
+fn null_to_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
 
 /// Canonical single-day box office collection entry (Day 0 = paid previews).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DailyCollectionEntry {
+    #[serde(default, deserialize_with = "null_to_default")]
     pub day: i32,
+    #[serde(default)]
     pub date: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub india_net_cr: f64,
+    #[serde(default)]
     pub change_pct: Option<f64>,
     #[serde(default)]
     pub shows: Option<i32>,
@@ -18,8 +46,11 @@ pub struct DailyCollectionEntry {
 pub struct MovieRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub movie_slug: String,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub language: String,
     #[serde(default)]
     pub original_language: Option<String>,
@@ -41,7 +72,7 @@ pub struct MovieRecord {
     pub cast_summary: Option<String>,
     #[serde(default)]
     pub budget_cr: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub india_net_cr: f64,
     #[serde(default)]
     pub india_gross_cr: Option<f64>,
@@ -51,22 +82,26 @@ pub struct MovieRecord {
     pub worldwide_gross_cr: Option<f64>,
     #[serde(default)]
     pub verdict: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub day_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub daily_breakdown: Vec<DailyCollectionEntry>,
-    #[serde(default = "default_primary_source")]
+    #[serde(
+        default = "default_primary_source",
+        deserialize_with = "null_to_primary_source"
+    )]
     pub primary_source: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub source_urls: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub variance_flag: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub manual_override: bool,
     #[serde(default)]
     pub latest_shows: Option<i32>,
     #[serde(default)]
     pub latest_occupancy_pct: Option<f64>,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub last_scraped_at: String,
     #[serde(default)]
     pub last_updated: Option<String>,
@@ -127,7 +162,7 @@ pub struct AppSettings {
     #[serde(default = "default_max_movies")]
     pub max_movies: usize,
     /// White-label `primary_source` (`sacnilk` -> `cinetracker_bo`).
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "null_to_true")]
     pub whitelabel_sources: bool,
 }
 
@@ -172,7 +207,7 @@ pub struct ConfigStatus {
     pub platform: String,
 }
 
-/// Real-time log entry streamed to the sync status sheet.
+/// Real-time log entry kept in memory for diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncLogEntry {
     pub timestamp: String,
@@ -194,9 +229,13 @@ pub struct SyncProgressEvent {
 /// Persisted offline-first snapshot stored inside Android app data directory.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalCacheSnapshot {
+    #[serde(default, deserialize_with = "null_to_default")]
     pub movies: Vec<MovieRecord>,
+    #[serde(default)]
     pub last_updated: Option<String>,
+    #[serde(default)]
     pub last_updated_ist: Option<String>,
+    #[serde(default)]
     pub last_report: Option<SyncReport>,
 }
 
@@ -240,4 +279,34 @@ pub struct UpdateProgressEvent {
     pub total_bytes: Option<u64>,
     pub percent: u8,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_explicit_null_fields_safely() {
+        let raw = r#"{
+            "movie_slug": "test-film",
+            "title": "Test Film",
+            "language": "Malayalam",
+            "india_net_cr": null,
+            "day_count": null,
+            "daily_breakdown": null,
+            "primary_source": null,
+            "source_urls": null,
+            "variance_flag": null,
+            "manual_override": null,
+            "last_scraped_at": "2026-12-19T05:00:00Z"
+        }"#;
+        let rec: MovieRecord = serde_json::from_str(raw).expect("null fields must deserialize");
+        assert_eq!(rec.india_net_cr, 0.0);
+        assert_eq!(rec.day_count, 0);
+        assert!(rec.daily_breakdown.is_empty());
+        assert_eq!(rec.primary_source, "cinetracker_bo");
+        assert!(rec.source_urls.is_empty());
+        assert!(!rec.variance_flag);
+        assert!(!rec.manual_override);
+    }
 }

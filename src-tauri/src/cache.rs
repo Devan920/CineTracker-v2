@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use tokio::sync::Mutex;
+
 use crate::error::AppResult;
 use crate::models::{AppSettings, LocalCacheSnapshot};
 
@@ -8,13 +10,19 @@ const SETTINGS_FILE: &str = "settings.json";
 
 /// Offline-first atomic JSON cache stored inside the Android app data directory
 /// (`Context.getFilesDir()` / Tauri `app_data_dir()`).
+/// Serializes writes with an async mutex so concurrent background refreshes and
+/// manual pull-to-refresh never race on the temp file rename.
 pub struct LocalCache {
     base_dir: PathBuf,
+    write_lock: Mutex<()>,
 }
 
 impl LocalCache {
     pub fn new(base_dir: PathBuf) -> Self {
-        Self { base_dir }
+        Self {
+            base_dir,
+            write_lock: Mutex::new(()),
+        }
     }
 
     pub fn base_dir(&self) -> &Path {
@@ -36,6 +44,7 @@ impl LocalCache {
 
     /// Writes snapshot atomically via temp-file rename so abrupt OS kills never corrupt cache.
     pub async fn save_snapshot(&self, snapshot: &LocalCacheSnapshot) -> AppResult<()> {
+        let _guard = self.write_lock.lock().await;
         write_json_atomic(&self.cache_path(), snapshot).await
     }
 
@@ -47,6 +56,7 @@ impl LocalCache {
     }
 
     pub async fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
+        let _guard = self.write_lock.lock().await;
         write_json_atomic(&self.settings_path(), settings).await
     }
 }
@@ -65,10 +75,22 @@ async fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> AppRe
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let tmp_path = path.with_extension("json.tmp");
+    let tmp_name = format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cache.json")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
     let json = serde_json::to_vec_pretty(value)?;
-    tokio::fs::write(&tmp_path, json).await?;
-    tokio::fs::rename(&tmp_path, path).await?;
+    if let Err(err) = tokio::fs::write(&tmp_path, json).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err.into());
+    }
+    if let Err(err) = tokio::fs::rename(&tmp_path, path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -83,7 +105,6 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         let cache = LocalCache::new(dir.clone());
 
-        // Missing file loads empty default without error.
         assert!(cache.load_snapshot().await.movies.is_empty());
 
         let snap = LocalCacheSnapshot {
@@ -102,11 +123,18 @@ mod tests {
             Some("18 Dec 2026, 11:30 PM IST")
         );
 
-        // Corrupted JSON recovers gracefully to empty default.
-        tokio::fs::write(cache.cache_path(), "{corrupt json")
+        // Concurrent saves must not corrupt or leave dangling .tmp files.
+        let c1 = std::sync::Arc::new(cache);
+        let c2 = std::sync::Arc::clone(&c1);
+        let s1 = snap.clone();
+        let s2 = snap.clone();
+        let (r1, r2) = tokio::join!(c1.save_snapshot(&s1), c2.save_snapshot(&s2));
+        assert!(r1.is_ok() && r2.is_ok());
+
+        tokio::fs::write(c1.cache_path(), "{corrupt json")
             .await
             .expect("write corrupt");
-        assert!(cache.load_snapshot().await.last_updated.is_none());
+        assert!(c1.load_snapshot().await.last_updated.is_none());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

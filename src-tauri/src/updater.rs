@@ -105,6 +105,18 @@ pub async fn check_latest_release() -> AppResult<UpdateInfo> {
         });
     }
 
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let remaining = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok());
+        if remaining == Some("0") {
+            return Err(AppError::Updater(
+                "GitHub API rate limit reached — please try again in a few minutes.".to_string(),
+            ));
+        }
+    }
+
     if !status.is_success() {
         return Err(AppError::Updater(format!(
             "GitHub Releases API returned HTTP {}",
@@ -197,25 +209,33 @@ where
         message: format!("Downloading {safe_name}…"),
     });
 
-    while let Some(chunk) = resp.chunk().await? {
-        file.write_all(&chunk).await?;
-        hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
-        let percent = total_bytes
-            .filter(|&t| t > 0)
-            .map(|t| ((downloaded.saturating_mul(100)) / t).min(99) as u8)
-            .unwrap_or(0);
-        on_progress(UpdateProgressEvent {
-            stage: "downloading".to_string(),
-            downloaded_bytes: downloaded,
-            total_bytes,
-            percent,
-            message: format!("Downloading {safe_name}…"),
-        });
+    let stream_res: AppResult<()> = async {
+        while let Some(chunk) = resp.chunk().await? {
+            file.write_all(&chunk).await?;
+            hasher.update(&chunk);
+            downloaded += chunk.len() as u64;
+            let percent = total_bytes
+                .filter(|&t| t > 0)
+                .map(|t| ((downloaded.saturating_mul(100)) / t).min(99) as u8)
+                .unwrap_or(0);
+            on_progress(UpdateProgressEvent {
+                stage: "downloading".to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                percent,
+                message: format!("Downloading {safe_name}…"),
+            });
+        }
+        file.flush().await?;
+        Ok(())
     }
+    .await;
 
-    file.flush().await?;
     drop(file);
+    if let Err(err) = stream_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
 
     // Optional cryptographic integrity check against GitHub Releases SHA-256 digest.
     if let Some(expected_hex) = info.apk_sha256.as_deref() {
@@ -235,7 +255,10 @@ where
         }
     }
 
-    tokio::fs::rename(&tmp_path, &apk_path).await?;
+    if let Err(err) = tokio::fs::rename(&tmp_path, &apk_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err.into());
+    }
 
     on_progress(UpdateProgressEvent {
         stage: "installing".to_string(),
@@ -287,7 +310,9 @@ fn sanitize_filename(raw: &str) -> String {
 
 #[cfg(target_os = "android")]
 fn trigger_android_installer(apk_path: &str) -> AppResult<()> {
-    use jni::objects::{JObject, JValue};
+    use std::mem::ManuallyDrop;
+
+    use jni::objects::{JClass, JObject, JValue};
     use jni::JavaVM;
 
     let ctx_handle = ndk_context::android_context();
@@ -297,27 +322,52 @@ fn trigger_android_installer(apk_path: &str) -> AppResult<()> {
         .attach_current_thread()
         .map_err(|e| AppError::Updater(format!("Failed to attach JVM thread: {e}")))?;
 
-    let context = unsafe { JObject::from_raw(ctx_handle.context().cast()) };
-    let path_jstr = env
-        .new_string(apk_path)
-        .map_err(|e| AppError::Updater(format!("JNI string error: {e}")))?;
+    // IMPORTANT: Never drop the borrowed global Context reference held by `ndk_context`.
+    let context = ManuallyDrop::new(unsafe { JObject::from_raw(ctx_handle.context().cast()) });
 
-    let path_obj = JObject::from(path_jstr);
+    // Load app class through the Context's ClassLoader (FindClass on a Tokio thread only
+    // searches the boot ClassLoader and fails with ClassNotFoundException on Android).
+    let class_loader = env
+        .call_method(
+            &*context,
+            "getClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )
+        .and_then(|v| v.l())
+        .map_err(|e| AppError::Updater(format!("Failed to obtain app ClassLoader: {e}")))?;
 
-    let class = env
-        .find_class("com/cinetracker/app/ApkInstaller")
+    let class_name = env
+        .new_string("com.cinetracker.app.ApkInstaller")
+        .map_err(|e| AppError::Updater(format!("JNI class name error: {e}")))?;
+    let class_name_obj = JObject::from(class_name);
+
+    let class_obj = env
+        .call_method(
+            &class_loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&class_name_obj)],
+        )
+        .and_then(|v| v.l())
         .map_err(|e| {
             AppError::Updater(format!(
                 "ApkInstaller Kotlin bridge missing (run apply_android_patches.sh): {e}"
             ))
         })?;
+    let class = JClass::from(class_obj);
+
+    let path_jstr = env
+        .new_string(apk_path)
+        .map_err(|e| AppError::Updater(format!("JNI string error: {e}")))?;
+    let path_obj = JObject::from(path_jstr);
 
     let res = env
         .call_static_method(
             &class,
             "installApk",
             "(Landroid/content/Context;Ljava/lang/String;)Z",
-            &[JValue::Object(&context), JValue::Object(&path_obj)],
+            &[JValue::Object(&*context), JValue::Object(&path_obj)],
         )
         .map_err(|e| {
             AppError::Updater(format!("ApkInstaller.installApk invocation failed: {e}"))

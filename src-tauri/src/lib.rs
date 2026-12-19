@@ -48,11 +48,20 @@ mod app_runtime {
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
-                            if state.is_syncing.load(Ordering::Relaxed) {
+                            if state
+                                .is_syncing
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_err()
+                            {
                                 continue;
                             }
                             if state.config.can_read_supabase() {
-                                if let Err(err) = refresh_from_supabase(&app, &state, "auto").await {
+                                if let Err(err) = refresh_from_supabase(&app, &state, "auto", true).await {
+                                    let mut guard = state.inner.write().await;
+                                    if !guard.movies.is_empty() {
+                                        guard.is_offline_cache = true;
+                                    }
+                                    drop(guard);
                                     state
                                         .push_log(
                                             &app,
@@ -61,8 +70,12 @@ mod app_runtime {
                                             format!("Auto-refresh failed (keeping cached data): {err}"),
                                         )
                                         .await;
+                                    let snap = state.snapshot().await;
+                                    let _ = app.emit("data://updated", &snap);
                                 }
+                                state.is_syncing.store(false, Ordering::SeqCst);
                             } else {
+                                state.is_syncing.store(false, Ordering::SeqCst);
                                 let _ = execute_sync(app.clone(), state.clone(), "auto").await;
                             }
                             state.recompute_next_refresh().await;
@@ -82,7 +95,19 @@ mod app_runtime {
             return;
         }
         tauri::async_runtime::spawn(async move {
-            if let Err(err) = refresh_from_supabase(&app, &state, "startup").await {
+            if state
+                .is_syncing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            if let Err(err) = refresh_from_supabase(&app, &state, "startup", true).await {
+                let mut guard = state.inner.write().await;
+                if !guard.movies.is_empty() {
+                    guard.is_offline_cache = true;
+                }
+                drop(guard);
                 state
                     .push_log(
                         &app,
@@ -91,7 +116,10 @@ mod app_runtime {
                         format!("Offline mode — showing cached snapshot ({err})"),
                     )
                     .await;
+                let snap = state.snapshot().await;
+                let _ = app.emit("data://updated", &snap);
             }
+            state.is_syncing.store(false, Ordering::SeqCst);
         });
     }
 

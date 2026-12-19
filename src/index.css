@@ -12,7 +12,7 @@
   html,
   body,
   #root {
-    min-height: 100%;
+    min-height: 100dvh;
     background-color: #090a0f;
     color: #f4f4f5;
     -webkit-tap-highlight-color: transparent;
@@ -35,6 +35,11 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.overscroll-contain {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -74,4 +79,17 @@
 
 .animate-soft-pulse {
   animation: soft-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes sync-rail {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.animate-sync-rail {
+  animation: sync-rail 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }

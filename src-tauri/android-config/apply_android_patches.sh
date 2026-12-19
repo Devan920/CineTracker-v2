@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Idempotently applies CineTracker's Android OTA APK installer permissions,
-# FileProvider, Kotlin helper, and release signing configuration to the
-# Tauri-generated Android project (`src-tauri/gen/android`).
+# FileProvider, Kotlin helper, release signing configuration, and API-safe
+# dark obsidian system bar themes to `src-tauri/gen/android`.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ANDROID_DIR="${SCRIPT_DIR}/../gen/android"
@@ -21,7 +21,7 @@ mkdir -p "${APP_MAIN}/res/xml" "${APP_MAIN}/java/com/cinetracker/app"
 cp "${SCRIPT_DIR}/file_paths.xml" "${APP_MAIN}/res/xml/file_paths.xml"
 cp "${SCRIPT_DIR}/ApkInstaller.kt" "${APP_MAIN}/java/com/cinetracker/app/ApkInstaller.kt"
 
-# 2. Patch AndroidManifest.xml with REQUEST_INSTALL_PACKAGES + FileProvider (idempotent)
+# 2. Patch AndroidManifest.xml with INTERNET, ACCESS_NETWORK_STATE, REQUEST_INSTALL_PACKAGES, and FileProvider
 python3 - "${MANIFEST}" <<'PY'
 import sys
 from pathlib import Path
@@ -29,19 +29,17 @@ from pathlib import Path
 manifest_path = Path(sys.argv[1])
 text = manifest_path.read_text(encoding="utf-8")
 
-if "android.permission.INTERNET" not in text:
-    text = text.replace(
-        "<application",
-        '    <uses-permission android:name="android.permission.INTERNET" />\n\n    <application',
-        1,
-    )
-
-if "android.permission.REQUEST_INSTALL_PACKAGES" not in text:
-    text = text.replace(
-        "<application",
-        '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n\n    <application',
-        1,
-    )
+for perm in (
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+):
+    if perm not in text:
+        text = text.replace(
+            "<application",
+            f'    <uses-permission android:name="{perm}" />\n\n    <application',
+            1,
+        )
 
 provider_block = """
         <provider
@@ -104,13 +102,7 @@ if (keystorePropertiesFile.exists()) {
 """
 
 insert_at = last_import_idx + 1
-patched_lines = (
-    lines[:insert_at]
-    + extra_imports
-    + [props_loader]
-    + lines[insert_at:]
-)
-text = "".join(patched_lines)
+text = "".join(lines[:insert_at] + extra_imports + [props_loader] + lines[insert_at:])
 
 signing_block = """    signingConfigs {
         create("release") {
@@ -141,7 +133,7 @@ gradle_path.write_text(text, encoding="utf-8")
 print("Patched build.gradle.kts for release keystore signing.")
 PY
 
-# 4. Polish Android dark obsidian status bar & navigation bar colors (#090A0F)
+# 4. Polish Android dark obsidian status bar & navigation bar colors (#090A0F), API-safe!
 for THEME_FILE in "${APP_MAIN}/res/values/themes.xml" "${APP_MAIN}/res/values-night/themes.xml"; do
   if [ -f "${THEME_FILE}" ]; then
     python3 - "${THEME_FILE}" <<'PY'
@@ -154,18 +146,44 @@ if "cinetracker_dark_bars" in text:
     print(f"{theme_path.name} already patched for dark system bars.")
     sys.exit(0)
 
+# Base attributes safe on API 23+ (windowLightNavigationBar goes in values-v27 below).
 items = """        <!-- cinetracker_dark_bars -->
         <item name="android:windowBackground">#090A0F</item>
         <item name="android:statusBarColor">#090A0F</item>
         <item name="android:navigationBarColor">#090A0F</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar">false</item>
     </style>"""
 
 if "</style>" in text:
     text = text.replace("</style>", items, 1)
     theme_path.write_text(text, encoding="utf-8")
-    print(f"Patched {theme_path} with obsidian dark system bars.")
+    print(f"Patched {theme_path} with API 23+ dark system bars.")
 PY
   fi
 done
+
+# API 27+: light navigation bar icon control (preserve all base theme items)
+if [ -f "${APP_MAIN}/res/values/themes.xml" ]; then
+  mkdir -p "${APP_MAIN}/res/values-v27" "${APP_MAIN}/res/values-v29"
+  python3 - "${APP_MAIN}/res/values/themes.xml" "${APP_MAIN}/res/values-v27/themes.xml" "${APP_MAIN}/res/values-v29/themes.xml" <<'PY'
+import sys
+from pathlib import Path
+
+base_text = Path(sys.argv[1]).read_text(encoding="utf-8")
+if "</style>" not in base_text:
+    print("Could not find </style> in base themes.xml; skipping v27/v29 overrides.")
+    sys.exit(0)
+
+v27_extra = '        <item name="android:windowLightNavigationBar">false</item>\n    </style>'
+v29_extra = (
+    '        <item name="android:windowLightNavigationBar">false</item>\n'
+    '        <item name="android:enforceStatusBarContrast">false</item>\n'
+    '        <item name="android:enforceNavigationBarContrast">false</item>\n'
+    '    </style>'
+)
+
+Path(sys.argv[2]).write_text(base_text.replace("</style>", v27_extra, 1), encoding="utf-8")
+Path(sys.argv[3]).write_text(base_text.replace("</style>", v29_extra, 1), encoding="utf-8")
+print("Wrote values-v27 and values-v29 dark bar overrides preserving base theme items.")
+PY
+fi

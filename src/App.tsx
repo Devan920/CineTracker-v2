@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
+  ArrowUpDown,
   Clock,
   Download,
-  Flame,
+  Film,
+  Home,
   RefreshCw,
   Search,
   Settings,
@@ -15,11 +16,18 @@ import { BrandLogo } from "./components/BrandLogo";
 import { MovieCard } from "./components/MovieCard";
 import { MovieDetailSheet } from "./components/MovieDetailSheet";
 import { SettingsSheet } from "./components/SettingsSheet";
-import { SyncStatusSheet } from "./components/SyncStatusSheet";
 import { UpdateModal } from "./components/UpdateModal";
-import { formatCrores, formatRelativeTime, LANGUAGE_CHIPS } from "./formatters";
 import {
-  cancelSync,
+  formatCrores,
+  formatRelativeTime,
+  fullLanguageLabel,
+  getLatestDayEntry,
+  getMovieOccupancy,
+  LANGUAGE_CHIPS,
+  SORT_OPTIONS,
+  type SortOptionId,
+} from "./formatters";
+import {
   checkForUpdate,
   downloadAndInstallUpdate,
   getBoxOfficeData,
@@ -33,20 +41,10 @@ import type {
   AppSettings,
   DashboardSnapshot,
   MovieRecord,
-  SyncLogEntry,
-  SyncProgressEvent,
   UiError,
   UpdateInfo,
   UpdateProgressEvent,
 } from "./types";
-
-const EMPTY_PROGRESS: SyncProgressEvent = {
-  stage: "idle",
-  message: "Ready",
-  current: 0,
-  total: 0,
-  percent: 0,
-};
 
 const DEFAULT_SNAPSHOT: DashboardSnapshot = {
   movies: [],
@@ -74,16 +72,15 @@ const DEFAULT_SNAPSHOT: DashboardSnapshot = {
 
 export function App() {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(DEFAULT_SNAPSHOT);
-  const [logs, setLogs] = useState<SyncLogEntry[]>([]);
-  const [syncProgress, setSyncProgress] = useState<SyncProgressEvent>(EMPTY_PROGRESS);
-  const [isSyncing, setIsSyncing] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorBanner, setErrorBanner] = useState<UiError | null>(null);
 
   const [selectedLang, setSelectedLang] = useState<string>("All");
+  const [sortBy, setSortBy] = useState<SortOptionId>("worldwide");
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedMovie, setSelectedMovie] = useState<MovieRecord | null>(null);
-  const [syncSheetOpen, setSyncSheetOpen] = useState(false);
+  // Store movie_slug (not snapshot object) so an open detail sheet updates live on auto-refresh.
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   // OTA APK update state
@@ -94,12 +91,15 @@ export function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
 
-  // Pull-to-refresh touch tracking
+  // Pull-to-refresh touch tracking with vertical intent detection
   const touchStartY = useRef<number | null>(null);
+  const touchStartX = useRef<number | null>(null);
+  const touchLockedVertical = useRef<boolean | null>(null);
   const [pullDistance, setPullDistance] = useState(0);
   const [, setTick] = useState(0);
 
   const inTauri = isTauriRuntime();
+  const anyModalOpen = selectedSlug !== null || settingsOpen || updateModalOpen;
 
   useEffect(() => {
     const id = window.setInterval(() => setTick((n) => n + 1), 30_000);
@@ -119,22 +119,21 @@ export function App() {
         const snap = await getBoxOfficeData();
         if (!active) return;
         setSnapshot(snap);
-        setLogs(snap.recent_logs);
-        setIsSyncing(snap.is_syncing);
+        setIsRefreshing(snap.is_syncing);
 
         unlisten = await subscribeAppEvents({
-          onLog: (entry) => setLogs((prev) => [...prev.slice(-199), entry]),
-          onSyncProgress: (ev) => setSyncProgress(ev),
           onDataUpdated: (nextSnap) => {
             setSnapshot(nextSnap);
-            setIsSyncing(nextSnap.is_syncing);
+            setIsRefreshing(nextSnap.is_syncing);
           },
           onSyncComplete: (nextSnap) => {
             setSnapshot(nextSnap);
-            setIsSyncing(nextSnap.is_syncing);
+            setIsRefreshing(nextSnap.is_syncing);
           },
           onUpdateAvailable: (info) => {
             setUpdateInfo(info);
+            setUpdateProgress(null);
+            setUpdateError(null);
             setUpdateModalOpen(true);
           },
           onUpdateProgress: (ev) => setUpdateProgress(ev),
@@ -153,11 +152,10 @@ export function App() {
     };
   }, [inTauri]);
 
-  const handleSyncNow = async () => {
-    if (!inTauri || isSyncing) return;
+  const handleRefresh = async () => {
+    if (!inTauri || isRefreshing) return;
     setErrorBanner(null);
-    setIsSyncing(true);
-    setSyncProgress({ stage: "listings", message: "Syncing live box office…", current: 0, total: 1, percent: 8 });
+    setIsRefreshing(true);
     try {
       const report = await syncNow();
       if (report.error_message) {
@@ -165,30 +163,23 @@ export function App() {
       }
     } catch (err) {
       const uiErr = normalizeUiError(err);
-      if (uiErr.code !== "CANCELLED") {
+      if (uiErr.code !== "CANCELLED" && uiErr.code !== "SYNC_IN_PROGRESS") {
         setErrorBanner(uiErr);
       }
     } finally {
-      setIsSyncing(false);
+      setIsRefreshing(false);
     }
   };
 
-  const handleCancelSync = async () => {
-    if (!inTauri) return;
-    try {
-      await cancelSync();
-    } catch (err) {
-      setErrorBanner(normalizeUiError(err));
-    }
-  };
-
-  const handleSaveSettings = async (next: AppSettings) => {
-    if (!inTauri) return;
+  const handleSaveSettings = async (next: AppSettings): Promise<boolean> => {
+    if (!inTauri) return false;
     try {
       const updated = await updateSettings(next);
       setSnapshot(updated);
+      return true;
     } catch (err) {
       setErrorBanner(normalizeUiError(err));
+      return false;
     }
   };
 
@@ -200,6 +191,7 @@ export function App() {
       const info = await checkForUpdate();
       setUpdateInfo(info);
       if (info.available) {
+        setUpdateProgress(null);
         setUpdateModalOpen(true);
       }
     } catch (err) {
@@ -213,6 +205,7 @@ export function App() {
     if (!inTauri || installingUpdate) return;
     setInstallingUpdate(true);
     setUpdateError(null);
+    setUpdateProgress(null);
     try {
       await downloadAndInstallUpdate();
     } catch (err) {
@@ -222,65 +215,158 @@ export function App() {
     }
   };
 
-  // Native-feeling pull-to-refresh handlers
+  const openUpdateModal = () => {
+    setUpdateProgress(null);
+    setUpdateError(null);
+    setUpdateModalOpen(true);
+  };
+
+  const closeUpdateModal = () => {
+    if (installingUpdate) return;
+    setUpdateModalOpen(false);
+    setUpdateProgress(null);
+  };
+
+  // Native-feeling pull-to-refresh: disabled inside modals and ignores horizontal chip swipes.
   const onTouchStart = (e: React.TouchEvent) => {
-    if (window.scrollY <= 0 && !isSyncing) {
-      touchStartY.current = e.touches[0].clientY;
+    if (anyModalOpen || isRefreshing || e.touches.length !== 1 || window.scrollY > 0) {
+      touchStartY.current = null;
+      touchStartX.current = null;
+      touchLockedVertical.current = null;
+      return;
     }
+    touchStartY.current = e.touches[0].clientY;
+    touchStartX.current = e.touches[0].clientX;
+    touchLockedVertical.current = null;
   };
 
   const onTouchMove = (e: React.TouchEvent) => {
-    if (touchStartY.current === null || isSyncing) return;
+    if (
+      anyModalOpen ||
+      isRefreshing ||
+      touchStartY.current === null ||
+      touchStartX.current === null ||
+      e.touches.length !== 1
+    ) {
+      return;
+    }
     const dy = e.touches[0].clientY - touchStartY.current;
-    if (dy > 0) {
+    const dx = e.touches[0].clientX - touchStartX.current;
+
+    if (touchLockedVertical.current === null && (Math.abs(dy) > 8 || Math.abs(dx) > 8)) {
+      touchLockedVertical.current = dy > 0 && Math.abs(dy) > Math.abs(dx) * 1.4;
+    }
+
+    if (touchLockedVertical.current && dy > 0 && window.scrollY <= 0) {
       setPullDistance(Math.min(82, dy * 0.45));
+    } else if (pullDistance > 0) {
+      setPullDistance(0);
     }
   };
 
   const onTouchEnd = () => {
-    if (pullDistance >= 58 && !isSyncing) {
-      void handleSyncNow();
+    if (pullDistance >= 58 && !isRefreshing && !anyModalOpen) {
+      void handleRefresh();
     }
     touchStartY.current = null;
+    touchStartX.current = null;
+    touchLockedVertical.current = null;
     setPullDistance(0);
   };
 
+  // Defensive deduplication by movie_slug before counting/filtering/sorting.
+  const uniqueMovies = useMemo<MovieRecord[]>(() => {
+    const map = new Map<string, MovieRecord>();
+    for (const m of snapshot.movies) {
+      if (!m?.movie_slug) continue;
+      if (!map.has(m.movie_slug)) {
+        map.set(m.movie_slug, m);
+      }
+    }
+    return Array.from(map.values());
+  }, [snapshot.movies]);
+
+  const languageCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    counts.set("All", uniqueMovies.length);
+    for (const m of uniqueMovies) {
+      const lang = fullLanguageLabel(m.language);
+      counts.set(lang, (counts.get(lang) ?? 0) + 1);
+    }
+    return counts;
+  }, [uniqueMovies]);
+
+  const selectedMovie = useMemo(
+    () => (selectedSlug ? uniqueMovies.find((m) => m.movie_slug === selectedSlug) ?? null : null),
+    [uniqueMovies, selectedSlug]
+  );
+
   const filteredMovies = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return snapshot.movies.filter((m) => {
-      if (selectedLang !== "All" && m.language.toLowerCase() !== selectedLang.toLowerCase()) {
+    const filtered = uniqueMovies.filter((m) => {
+      if (
+        selectedLang !== "All" &&
+        fullLanguageLabel(m.language).toLowerCase() !== selectedLang.toLowerCase()
+      ) {
         return false;
       }
       if (q) {
-        return `${m.title} ${m.language} ${m.verdict ?? ""} ${m.cast_summary ?? ""}`
-          .toLowerCase()
-          .includes(q);
+        const haystack = `${m.title} ${fullLanguageLabel(m.language)} ${m.verdict ?? ""} ${m.cast_summary ?? ""}`.toLowerCase();
+        return haystack.includes(q);
       }
       return true;
     });
-  }, [snapshot.movies, selectedLang, searchQuery]);
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      if (sortBy === "india_net") {
+        return (b.india_net_cr ?? -1) - (a.india_net_cr ?? -1);
+      }
+      if (sortBy === "latest_day") {
+        const aVal = getLatestDayEntry(a)?.india_net_cr ?? -1;
+        const bVal = getLatestDayEntry(b)?.india_net_cr ?? -1;
+        return bVal - aVal;
+      }
+      if (sortBy === "occupancy") {
+        const aOcc = getMovieOccupancy(a, getLatestDayEntry(a)) ?? -1;
+        const bOcc = getMovieOccupancy(b, getLatestDayEntry(b)) ?? -1;
+        return bOcc - aOcc;
+      }
+      const aWw = a.worldwide_gross_cr ?? a.india_gross_cr ?? a.india_net_cr ?? 0;
+      const bWw = b.worldwide_gross_cr ?? b.india_gross_cr ?? b.india_net_cr ?? 0;
+      return bWw - aWw;
+    });
+    return sorted;
+  }, [uniqueMovies, selectedLang, searchQuery, sortBy]);
 
   const totalWorldwide = useMemo(
     () =>
-      filteredMovies.reduce(
-        (sum, m) => sum + (m.worldwide_gross_cr ?? m.india_gross_cr ?? m.india_net_cr),
-        0
-      ),
+      filteredMovies.reduce((sum, m) => {
+        const val = m.worldwide_gross_cr ?? m.india_gross_cr ?? m.india_net_cr;
+        return sum + (Number.isFinite(val) && val > 0 ? val : 0);
+      }, 0),
     [filteredMovies]
   );
 
+  const hasActiveFilters = selectedLang !== "All" || searchQuery.trim().length > 0;
   const lastUpdatedText = snapshot.last_updated_ist
-    ? `${snapshot.last_updated_ist} (${formatRelativeTime(snapshot.last_updated)})`
+    ? `${formatRelativeTime(snapshot.last_updated)} · ${snapshot.last_updated_ist}`
     : snapshot.last_updated
       ? formatRelativeTime(snapshot.last_updated)
       : "Not synced yet";
 
+  const clearFilters = () => {
+    setSelectedLang("All");
+    setSearchQuery("");
+  };
+
   return (
     <div
-      className="min-h-screen bg-[#090A0F] pb-24 text-zinc-100"
+      className="min-h-[100dvh] bg-[#090A0F] pb-24 text-zinc-100"
       onTouchStart={onTouchStart}
       onTouchMove={onTouchMove}
       onTouchEnd={onTouchEnd}
+      onTouchCancel={onTouchEnd}
     >
       {/* Pull-to-refresh Indicator */}
       {pullDistance > 6 && (
@@ -292,12 +378,12 @@ export function App() {
             className={`h-4 w-4 ${pullDistance >= 58 ? "animate-spin text-emerald-400" : ""}`}
           />
           <span className="ml-2 font-mono text-[10px] uppercase tracking-wider">
-            {pullDistance >= 58 ? "Release to sync" : "Pull to refresh"}
+            {pullDistance >= 58 ? "Release to refresh" : "Pull to refresh"}
           </span>
         </div>
       )}
 
-      {/* Sticky Mobile Top Bar */}
+      {/* Sticky Minimalist Header */}
       <header className="safe-top sticky top-0 z-30 border-b border-white/[0.07] bg-[#090A0F]/92 backdrop-blur-xl">
         <div className="mx-auto max-w-2xl px-4 pb-3">
           <div className="flex items-center justify-between gap-2">
@@ -307,69 +393,85 @@ export function App() {
               {updateInfo?.available && (
                 <button
                   type="button"
-                  onClick={() => setUpdateModalOpen(true)}
-                  className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 font-mono text-[10px] font-bold text-emerald-200"
+                  onClick={openUpdateModal}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 font-mono text-[10px] font-bold text-emerald-200"
                 >
                   <Download className="h-3 w-3" />v{updateInfo.latest_version}
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={() => void handleSyncNow()}
-                disabled={!inTauri || isSyncing}
-                className="inline-flex h-9 items-center gap-1.5 rounded-full bg-amber-500 px-3.5 text-xs font-bold text-zinc-950 active:scale-95 disabled:opacity-60"
+              <span
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] font-semibold ${
+                  snapshot.is_offline_cache
+                    ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                    : snapshot.config_status.supabase_read_configured
+                      ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                      : "border-zinc-700 bg-zinc-800/80 text-zinc-300"
+                }`}
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`} />
-                {isSyncing ? `${syncProgress.percent}%` : "Sync Now"}
-              </button>
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    snapshot.is_offline_cache
+                      ? "bg-amber-400"
+                      : snapshot.config_status.supabase_read_configured
+                        ? "animate-soft-pulse bg-emerald-400"
+                        : "bg-zinc-400"
+                  }`}
+                />
+                {snapshot.is_offline_cache
+                  ? "Offline"
+                  : snapshot.config_status.supabase_read_configured
+                    ? "Live"
+                    : "Local"}
+              </span>
             </div>
           </div>
 
-          {/* Last Updated Timestamp Strip */}
-          <div className="mt-2.5 flex items-center justify-between gap-2 text-[10px]">
+          {/* Subtle Last Updated Timestamp */}
+          <div className="mt-2 flex items-center justify-between gap-2 text-[10px]">
             <span className="flex min-w-0 items-center gap-1.5 font-mono text-zinc-400">
-              <Clock className="h-3 w-3 shrink-0 text-amber-400" />
-              <span className="truncate">Last Updated: {lastUpdatedText}</span>
-            </span>
-            <span
-              className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[9px] font-semibold ${
-                snapshot.is_offline_cache
-                  ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
-                  : snapshot.config_status.supabase_read_configured
-                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                    : "border-zinc-700 bg-zinc-800/70 text-zinc-300"
-              }`}
-            >
-              {snapshot.is_offline_cache
-                ? "Cached"
-                : snapshot.config_status.supabase_read_configured
-                  ? "Live DB"
-                  : "Local"}
+              <Clock className="h-3 w-3 shrink-0 text-amber-400/90" />
+              <span className="truncate">
+                {isRefreshing ? "Refreshing live box office…" : `Last updated ${lastUpdatedText}`}
+              </span>
             </span>
           </div>
         </div>
+
+        {/* Slim Indeterminate Progress Rail */}
+        {isRefreshing && (
+          <div className="relative h-[2px] w-full overflow-hidden bg-white/[0.04]">
+            <div className="animate-sync-rail h-full w-1/3 bg-gradient-to-r from-amber-500 via-emerald-400 to-amber-400" />
+          </div>
+        )}
       </header>
 
-      {/* Main Scrollable Feed */}
+      {/* Main Scrollable Home Feed */}
       <main className="mx-auto max-w-2xl space-y-3.5 px-4 pt-3.5">
         {!inTauri && (
           <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-200">
             <WifiOff className="h-4 w-4 shrink-0" />
-            <span>Preview mode — launch inside Tauri Android/Desktop shell to enable live Rust sync.</span>
+            <span>Preview mode — launch inside the CineTracker Android app to load live data.</span>
+          </div>
+        )}
+
+        {snapshot.is_offline_cache && uniqueMovies.length > 0 && (
+          <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2.5 text-[11px] text-amber-200">
+            <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
+            <span>Showing saved offline snapshot. Pull down to refresh when back online.</span>
           </div>
         )}
 
         {errorBanner && (
           <div className="flex items-start justify-between gap-2.5 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
-            <div className="flex items-start gap-2">
+            <div className="flex min-w-0 items-start gap-2">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <p className="text-[11px] leading-snug">{errorBanner.message}</p>
+              <p className="break-words text-[11px] leading-snug">{errorBanner.message}</p>
             </div>
             <button
               type="button"
               onClick={() => setErrorBanner(null)}
-              className="rounded p-1 text-rose-300"
+              className="shrink-0 rounded p-1 text-rose-300"
               aria-label="Dismiss error"
             >
               <X className="h-3.5 w-3.5" />
@@ -377,138 +479,209 @@ export function App() {
           </div>
         )}
 
-        {/* Search Input */}
+        {/* Compact Summary Header */}
+        {uniqueMovies.length > 0 && (
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-gradient-to-r from-[#0E1119] to-[#121622] px-4 py-3">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-500/25 bg-amber-500/10 text-amber-300">
+                <Film className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                  {hasActiveFilters ? "Filtered Releases" : "Active Movies"}
+                </p>
+                <p className="font-mono text-sm font-bold text-zinc-50 tabular-nums">
+                  {hasActiveFilters
+                    ? `${filteredMovies.length} of ${uniqueMovies.length}`
+                    : `${uniqueMovies.length} tracked`}
+                </p>
+              </div>
+            </div>
+
+            <div className="text-right">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                Combined Worldwide
+              </p>
+              <p className="font-mono text-sm font-bold text-amber-300 tabular-nums">
+                {formatCrores(totalWorldwide)}
+              </p>
+            </div>
+          </section>
+        )}
+
+        {/* Search Input with Instant Clear */}
         <div className="relative">
-          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
           <input
-            type="search"
+            type="text"
+            inputMode="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search movies, cast, verdict…"
-            className="h-11 w-full rounded-2xl border border-white/[0.08] bg-[#0E1119] pl-10 pr-4 text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:border-amber-500/40 focus:outline-none"
+            placeholder="Search movies, language, cast, verdict…"
+            aria-label="Search movies"
+            className="h-11 w-full rounded-2xl border border-white/[0.08] bg-[#0E1119] pl-10 pr-10 text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:border-amber-500/45 focus:outline-none"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              className="absolute right-2.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-white/[0.06] text-zinc-300 hover:bg-white/10"
+              aria-label="Clear search"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
 
         {/* Language Filter Chips */}
         <div className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5">
           {LANGUAGE_CHIPS.map((chip) => {
             const active = selectedLang === chip.id;
+            const count = languageCounts.get(chip.id) ?? 0;
+            if (chip.id !== "All" && count === 0 && !active) return null;
             return (
               <button
                 key={chip.id}
                 type="button"
                 onClick={() => setSelectedLang(chip.id)}
-                className={`shrink-0 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition ${
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition ${
                   active
                     ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
-                    : "border-white/[0.08] bg-[#0E1119] text-zinc-400"
+                    : "border-white/[0.08] bg-[#0E1119] text-zinc-300 hover:border-white/20"
                 }`}
               >
-                {chip.label}
+                <span>{chip.label}</span>
+                {uniqueMovies.length > 0 && (
+                  <span
+                    className={`font-mono text-[10px] tabular-nums ${
+                      active ? "text-amber-300" : "text-zinc-500"
+                    }`}
+                  >
+                    {count}
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
 
-        {/* Compact Summary Row */}
-        {snapshot.movies.length > 0 && (
-          <div className="flex items-center justify-between rounded-2xl border border-white/[0.06] bg-[#0E1119]/75 px-4 py-2.5 text-xs">
-            <span className="font-mono text-zinc-400 tabular-nums">
-              {filteredMovies.length} releases
+        {/* Sort Control Row */}
+        {filteredMovies.length > 1 && (
+          <div className="flex items-center justify-between gap-2 px-0.5">
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              <ArrowUpDown className="h-3 w-3" />
+              Sort by
             </span>
-            <span className="font-mono font-bold text-amber-300 tabular-nums">
-              {formatCrores(totalWorldwide)} WW
-            </span>
+            <div className="no-scrollbar flex gap-1.5 overflow-x-auto">
+              {SORT_OPTIONS.map((opt) => {
+                const active = sortBy === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSortBy(opt.id)}
+                    className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? "bg-white/10 text-amber-200"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
         {/* Movie Feed Cards */}
         {loading ? (
           <div className="space-y-3">
-            {Array.from({ length: 5 }).map((_, i) => (
+            {Array.from({ length: 4 }).map((_, i) => (
               <div
                 key={i}
-                className="h-32 animate-pulse rounded-2xl border border-white/[0.05] bg-[#0E1119]"
+                className="h-[196px] animate-pulse rounded-2xl border border-white/[0.05] bg-[#0E1119]"
               />
             ))}
           </div>
         ) : filteredMovies.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-3xl border border-dashed border-white/10 bg-[#0E1119]/50 px-6 py-16 text-center">
-            <Flame className="h-8 w-8 text-amber-400/75" />
+          <div className="flex flex-col items-center justify-center rounded-3xl border border-dashed border-white/10 bg-[#0E1119]/60 px-6 py-14 text-center">
+            {snapshot.is_offline_cache ? (
+              <WifiOff className="h-8 w-8 text-amber-400/80" />
+            ) : uniqueMovies.length === 0 ? (
+              <Film className="h-8 w-8 text-amber-400/80" />
+            ) : (
+              <Search className="h-8 w-8 text-zinc-400" />
+            )}
             <h2 className="mt-3 font-display text-base font-bold text-zinc-100">
-              {snapshot.movies.length === 0 ? "No Box Office Data Yet" : "No Matching Releases"}
+              {uniqueMovies.length === 0
+                ? snapshot.is_offline_cache
+                  ? "No Saved Data Offline"
+                  : "No Box Office Data Yet"
+                : "No Matching Movies"}
             </h2>
-            <p className="mt-1 max-w-xs text-xs text-zinc-400">
-              {snapshot.movies.length === 0
-                ? "Pull down or tap Sync Now to fetch the latest live theatrical box office collections."
-                : "Try switching the language filter or clearing search."}
+            <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-zinc-400">
+              {uniqueMovies.length === 0
+                ? "Pull down to refresh once you are online to load live theatrical collections."
+                : "No movies match your current search or language filter."}
             </p>
-            {snapshot.movies.length === 0 && inTauri && (
+            {uniqueMovies.length === 0 && inTauri ? (
               <button
                 type="button"
-                onClick={() => void handleSyncNow()}
-                className="mt-4 inline-flex items-center gap-2 rounded-2xl bg-amber-500 px-5 py-2.5 text-xs font-bold text-zinc-950"
+                onClick={() => void handleRefresh()}
+                disabled={isRefreshing}
+                className="mt-4 inline-flex items-center gap-2 rounded-2xl bg-amber-500 px-5 py-2.5 text-xs font-bold text-zinc-950 disabled:opacity-60"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Sync Now
+                <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+                {isRefreshing ? "Refreshing…" : "Try Refreshing"}
               </button>
-            )}
+            ) : hasActiveFilters ? (
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="mt-4 rounded-2xl border border-amber-500/40 bg-amber-500/15 px-5 py-2.5 text-xs font-semibold text-amber-200"
+              >
+                Clear Filters
+              </button>
+            ) : null}
           </div>
         ) : (
           <div className="space-y-3">
             {filteredMovies.map((movie) => (
-              <MovieCard key={movie.movie_slug} movie={movie} onSelect={setSelectedMovie} />
+              <MovieCard
+                key={movie.movie_slug}
+                movie={movie}
+                onSelect={(m) => setSelectedSlug(m.movie_slug)}
+              />
             ))}
+            <p className="pt-1 text-center font-mono text-[10px] text-zinc-500">
+              Pull down anywhere on top to refresh · Tap a card for day-by-day numbers
+            </p>
           </div>
         )}
       </main>
 
-      {/* Bottom Thumb Navigation Bar */}
+      {/* Clean 2-Tab Bottom Navigation Bar */}
       <nav className="safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-white/[0.08] bg-[#090A0F]/94 backdrop-blur-xl">
-        <div className="mx-auto grid max-w-2xl grid-cols-3 px-4 pt-2">
+        <div className="mx-auto grid max-w-2xl grid-cols-2 px-6 pt-2">
           <NavButton
-            active={!syncSheetOpen && !settingsOpen}
-            icon={<Flame className="h-5 w-5" />}
-            label="Live"
-            onClick={() => {
-              setSyncSheetOpen(false);
-              setSettingsOpen(false);
-            }}
-          />
-          <NavButton
-            active={syncSheetOpen}
-            icon={<Activity className="h-5 w-5" />}
-            label={isSyncing ? `${syncProgress.percent}%` : "Sync"}
-            onClick={() => {
-              setSettingsOpen(false);
-              setSyncSheetOpen(true);
-            }}
+            active={!settingsOpen}
+            icon={<Home className="h-5 w-5" />}
+            label="Home"
+            onClick={() => setSettingsOpen(false)}
           />
           <NavButton
             active={settingsOpen}
             badge={Boolean(updateInfo?.available)}
             icon={<Settings className="h-5 w-5" />}
             label="Settings"
-            onClick={() => {
-              setSyncSheetOpen(false);
-              setSettingsOpen(true);
-            }}
+            onClick={() => setSettingsOpen(true)}
           />
         </div>
       </nav>
 
       {/* Modals & Sheets */}
-      <MovieDetailSheet movie={selectedMovie} onClose={() => setSelectedMovie(null)} />
-
-      <SyncStatusSheet
-        open={syncSheetOpen}
-        logs={logs}
-        progress={syncProgress}
-        isSyncing={isSyncing}
-        onSyncNow={() => void handleSyncNow()}
-        onCancel={() => void handleCancelSync()}
-        onClose={() => setSyncSheetOpen(false)}
-      />
+      <MovieDetailSheet movie={selectedMovie} onClose={() => setSelectedSlug(null)} />
 
       <SettingsSheet
         open={settingsOpen}
@@ -520,7 +693,7 @@ export function App() {
         onCheckUpdate={handleCheckUpdate}
         onOpenUpdateModal={() => {
           setSettingsOpen(false);
-          setUpdateModalOpen(true);
+          openUpdateModal();
         }}
         onSave={handleSaveSettings}
         onClose={() => setSettingsOpen(false)}
@@ -532,7 +705,7 @@ export function App() {
         installing={installingUpdate}
         error={updateError}
         onInstall={() => void handleInstallUpdate()}
-        onClose={() => setUpdateModalOpen(false)}
+        onClose={closeUpdateModal}
       />
     </div>
   );
@@ -556,7 +729,7 @@ function NavButton({
       type="button"
       onClick={onClick}
       className={`relative flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-xl transition ${
-        active ? "text-amber-300" : "text-zinc-500"
+        active ? "text-amber-300" : "text-zinc-400 hover:text-zinc-200"
       }`}
     >
       <div className="relative">

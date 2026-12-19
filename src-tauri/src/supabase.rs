@@ -235,7 +235,13 @@ impl SupabaseClient {
 
                 let status = resp.status();
                 if status.is_success() {
-                    let rows = resp.json::<Vec<Value>>().await.unwrap_or_default();
+                    let rows = resp
+                        .json::<Vec<Value>>()
+                        .await
+                        .map_err(|e| AppError::Supabase {
+                            status: status.as_u16(),
+                            message: format!("Malformed existing-rows response: {e}"),
+                        })?;
                     for row in rows {
                         if let Some(slug) = row.get("movie_slug").and_then(Value::as_str) {
                             existing.insert(slug.to_string(), row);
@@ -407,7 +413,8 @@ impl SupabaseClient {
             }
         }
 
-        // Sync normalized day-wise rows for non-locked movies.
+        // Sync normalized day-wise rows for non-locked movies (deduplicated per movie/day
+        // so PostgREST never hits "ON CONFLICT DO UPDATE cannot affect row a second time").
         let mut daily_rows: Vec<Value> = Vec::new();
         for rec in &deduped {
             if locked_slugs.contains(&rec.movie_slug) {
@@ -416,7 +423,11 @@ impl SupabaseClient {
             let Some(movie_id) = slug_to_id.get(&rec.movie_slug) else {
                 continue;
             };
+            let mut seen_days: HashSet<i32> = HashSet::new();
             for entry in &rec.daily_breakdown {
+                if !seen_days.insert(entry.day) {
+                    continue;
+                }
                 daily_rows.push(serde_json::json!({
                     "movie_id": movie_id,
                     "movie_slug": rec.movie_slug,
@@ -607,5 +618,13 @@ mod tests {
         );
         let unrelated = r#"{"code":"23505","message":"duplicate key value"}"#;
         assert_eq!(SupabaseClient::detect_missing_optional_col(unrelated), None);
+    }
+
+    #[test]
+    fn truncates_utf8_errors_safely() {
+        let long_rupee = "₹".repeat(300);
+        let out = truncate_error(&long_rupee);
+        assert!(out.ends_with('…'));
+        assert_eq!(out.chars().count(), 261);
     }
 }

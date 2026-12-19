@@ -60,8 +60,8 @@ export async function updateSettings(settings: AppSettings): Promise<DashboardSn
 }
 
 export async function subscribeAppEvents(handlers: {
-  onLog: (entry: SyncLogEntry) => void;
-  onSyncProgress: (event: SyncProgressEvent) => void;
+  onLog?: (entry: SyncLogEntry) => void;
+  onSyncProgress?: (event: SyncProgressEvent) => void;
   onDataUpdated: (snapshot: DashboardSnapshot) => void;
   onSyncComplete: (snapshot: DashboardSnapshot) => void;
   onUpdateAvailable: (info: UpdateInfo) => void;
@@ -70,14 +70,21 @@ export async function subscribeAppEvents(handlers: {
   if (!isTauriRuntime()) {
     return () => {};
   }
-  const unlisteners: UnlistenFn[] = await Promise.all([
-    listen<SyncLogEntry>("sync://log", (e) => handlers.onLog(e.payload)),
-    listen<SyncProgressEvent>("sync://progress", (e) => handlers.onSyncProgress(e.payload)),
+  const tasks: Promise<UnlistenFn>[] = [
     listen<DashboardSnapshot>("data://updated", (e) => handlers.onDataUpdated(e.payload)),
     listen<DashboardSnapshot>("sync://complete", (e) => handlers.onSyncComplete(e.payload)),
     listen<UpdateInfo>("updater://available", (e) => handlers.onUpdateAvailable(e.payload)),
     listen<UpdateProgressEvent>("updater://progress", (e) => handlers.onUpdateProgress(e.payload)),
-  ]);
+  ];
+  if (handlers.onLog) {
+    const fn = handlers.onLog;
+    tasks.push(listen<SyncLogEntry>("sync://log", (e) => fn(e.payload)));
+  }
+  if (handlers.onSyncProgress) {
+    const fn = handlers.onSyncProgress;
+    tasks.push(listen<SyncProgressEvent>("sync://progress", (e) => fn(e.payload)));
+  }
+  const unlisteners: UnlistenFn[] = await Promise.all(tasks);
   return () => {
     for (const fn of unlisteners) fn();
   };

@@ -44,9 +44,9 @@ pub struct UiError {
     pub retryable: bool,
 }
 
-impl From<AppError> for UiError {
-    fn from(err: AppError) -> Self {
-        let (code, retryable) = match &err {
+impl UiError {
+    fn from_app_error(err: &AppError) -> Self {
+        let (code, retryable) = match err {
             AppError::Http(e) => ("HTTP_ERROR", e.is_timeout() || e.is_connect()),
             AppError::Url(_) => ("URL_ERROR", false),
             AppError::Json(_) => ("JSON_ERROR", false),
@@ -68,12 +68,18 @@ impl From<AppError> for UiError {
     }
 }
 
+impl From<AppError> for UiError {
+    fn from(err: AppError) -> Self {
+        Self::from_app_error(&err)
+    }
+}
+
 impl Serialize for AppError {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        UiError::from(AppError::Scraper(self.to_string())).serialize(serializer)
+        UiError::from_app_error(self).serialize(serializer)
     }
 }
 
