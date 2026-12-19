@@ -59,6 +59,18 @@ export async function updateSettings(settings: AppSettings): Promise<DashboardSn
   return invoke<DashboardSnapshot>("update_settings", { settings });
 }
 
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
+    throw new Error("Invalid URL scheme");
+  }
+  if (!isTauriRuntime()) {
+    window.open(trimmed, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke<void>("open_external_url", { url: trimmed });
+}
+
 export async function subscribeAppEvents(handlers: {
   onLog?: (entry: SyncLogEntry) => void;
   onSyncProgress?: (event: SyncProgressEvent) => void;

@@ -225,7 +225,15 @@ class SacnilkScraper(BaseScraper):
                     "language": (
                         "Pan-India"
                         if is_pan_india
-                        else (detected_lang or requested_lang or "Hindi")
+                        else (
+                            detected_lang
+                            or (
+                                requested_lang
+                                if requested_lang and requested_lang.lower() != "all"
+                                else None
+                            )
+                            or "Hindi"
+                        )
                     ),
                     "original_language": detected_lang,
                     "release_date": release_date,
@@ -249,13 +257,13 @@ class SacnilkScraper(BaseScraper):
                     continue
                 detail_url = self.resolve_url(link["href"])
                 cells = tr.find_all(["td", "th"])
-                row_txt = cells[0].get_text(" ", strip=True) if cells else ""
+                row_txt = re.sub(r"\s+", " ", cells[0].get_text(" ", strip=True)).strip() if cells else ""
                 # Strip trailing "Bollywood • 2026" from title cell
                 clean_title = re.sub(
                     r"\s+(?:Bollywood|Mollywood|Kollywood|Tollywood|Sandalwood|Hollywood)\s*•.*$",
                     "",
                     row_txt,
-                    flags=re.I,
+                    flags=re.I | re.DOTALL,
                 ).strip()
                 if not clean_title or clean_title.lower() == "details":
                     clean_title = self._humanize_movie_slug(self._slug_from_movie_url(detail_url))
@@ -501,7 +509,11 @@ class SacnilkScraper(BaseScraper):
                         "language": (
                             "Pan-India"
                             if is_pan_india_category
-                            else (detected_lang or requested_lang or "Hindi")
+                            else (
+                                detected_lang
+                                or (requested_lang if requested_lang and requested_lang.lower() != "all" else None)
+                                or "Hindi"
+                            )
                         ),
                         "original_language": detected_lang,
                         "release_date": release_date,
@@ -1065,6 +1077,21 @@ class SacnilkScraper(BaseScraper):
         candidates_by_key: dict[str, dict[str, Any]] = {}
 
         for cat_lang, url in category_urls:
+            remaining = self._remaining_budget_sec()
+            if remaining is not None and (
+                remaining <= 1.0
+                or (
+                    candidates_by_key
+                    and (remaining <= 10.0 or len(candidates_by_key) >= self.settings.live_movie_limit * 2)
+                )
+            ):
+                logger.info(
+                    "[%s] Budget %.1fs left (%d candidates ready); proceeding to detail enrichment.",
+                    self.source_name,
+                    remaining,
+                    len(candidates_by_key),
+                )
+                break
             try:
                 logger.info("[%s] Fetching %s listing: %s", self.source_name, cat_lang, url)
                 html = self.fetch_html(url)
@@ -1081,6 +1108,9 @@ class SacnilkScraper(BaseScraper):
                                 existing[k] = v
                         if item.get("is_live_priority"):
                             existing["is_live_priority"] = True
+            except TimeoutError as exc:
+                logger.info("[%s] Stopping category scan cleanly on timeout budget: %s", self.source_name, exc)
+                break
             except Exception as exc:
                 metrics["movie_errors"] += 1
                 logger.error("[%s] Failed category listing %s (%s): %s", self.source_name, cat_lang, url, exc)
@@ -1095,10 +1125,19 @@ class SacnilkScraper(BaseScraper):
                     }
                 )
 
-        # Keep live running movies prioritized ahead of static archive rows
+        # Prioritize live box-office movies with day counts / quicknews / live figures first
         candidates = sorted(
             candidates_by_key.values(),
-            key=lambda c: (not bool(c.get("is_live_priority")), -(int(c.get("day_count") or 0) > 0)),
+            key=lambda c: (
+                not (
+                    bool(c.get("quicknews_url"))
+                    or int(c.get("day_count") or 0) > 0
+                    or (bool(c.get("is_live_priority")) and (c.get("india_net_cr") or 0) > 0)
+                ),
+                not bool(c.get("is_live_priority")),
+                -(int(c.get("day_count") or 0)),
+                -(float(c.get("india_net_cr") or 0.0)),
+            ),
         )
         if limit is not None and limit > 0:
             candidates = candidates[:limit]
@@ -1107,44 +1146,81 @@ class SacnilkScraper(BaseScraper):
         results: list[RawScrapedMovie] = []
         req_lang_lower = (language or "all").strip().lower()
         total_candidates = len(candidates)
+        detail_cap = (
+            total_candidates
+            if limit is not None
+            else (self.settings.live_movie_limit if self._deadline_mono is not None else total_candidates)
+        )
 
         for idx, item in enumerate(candidates, start=1):
             if idx == 1 or idx % 20 == 0 or idx == total_candidates:
                 logger.info("[%s] Scraping movie %d/%d: %s", self.source_name, idx, total_candidates, item.get("title"))
             movie_title = item.get("title", "Unknown")
             detail_url = item.get("detail_url")
+            remaining = self._remaining_budget_sec()
+            skip_detail = (
+                idx > detail_cap
+                or (remaining is not None and remaining <= 1.5)
+            )
             try:
-                detail_html = self.fetch_html(detail_url) if detail_url else ""
-                raw_detail = (
-                    self.parse_movie_details(detail_html, item)
-                    if detail_html
-                    else dict(item)
-                )
-
-                # If a live /quicknews/*_Box_Office_Collection_Day_* URL exists and adds missing or newer Day N data, fetch it
-                qn_url = raw_detail.get("quicknews_url")
-                qn_match = _QUICKNEWS_DAY_RE.search(qn_url) if qn_url else None
-                qn_day_num = int(qn_match.group("day")) if qn_match else 0
-                cur_max_day = int(raw_detail.get("max_day_seen") or 0)
-                needs_quicknews = bool(
-                    qn_url
-                    and (
-                        raw_detail.get("india_net_cr") in {None, 0, 0.0}
-                        or not raw_detail.get("daily_breakdown")
-                        or qn_day_num > cur_max_day
-                    )
-                )
-                if needs_quicknews and qn_url:
+                if skip_detail:
+                    # Preserve inline listing numbers without slow detail HTTP calls when budgeted
+                    if (
+                        float(item.get("india_net_cr") or 0.0) <= 0.0
+                        and item.get("worldwide_gross_cr") is None
+                        and item.get("india_gross_cr") is None
+                    ):
+                        continue
+                    raw_detail = dict(item)
+                else:
                     try:
-                        qn_html = self.fetch_html(qn_url)
-                        qn_parsed = self.parse_quicknews_day_page(
-                            qn_html,
-                            release_date=raw_detail.get("release_date"),
-                            fallback_year=raw_detail.get("release_year"),
+                        detail_html = self.fetch_html(detail_url) if detail_url else ""
+                    except TimeoutError as timeout_exc:
+                        if (
+                            float(item.get("india_net_cr") or 0.0) > 0.0
+                            or item.get("worldwide_gross_cr") is not None
+                        ):
+                            logger.info(
+                                "[%s] Timeout on detail for '%s', using listing figures: %s",
+                                self.source_name,
+                                movie_title,
+                                timeout_exc,
+                            )
+                            detail_html = ""
+                        else:
+                            raise
+                    raw_detail = (
+                        self.parse_movie_details(detail_html, item)
+                        if detail_html
+                        else dict(item)
+                    )
+
+                    # If a live /quicknews/*_Box_Office_Collection_Day_* URL exists and adds missing or newer Day N data, fetch it
+                    qn_url = raw_detail.get("quicknews_url")
+                    qn_match = _QUICKNEWS_DAY_RE.search(qn_url) if qn_url else None
+                    qn_day_num = int(qn_match.group("day")) if qn_match else 0
+                    cur_max_day = int(raw_detail.get("max_day_seen") or 0)
+                    qn_remaining = self._remaining_budget_sec()
+                    needs_quicknews = bool(
+                        qn_url
+                        and (qn_remaining is None or qn_remaining > 2.0)
+                        and (
+                            raw_detail.get("india_net_cr") in {None, 0, 0.0}
+                            or not raw_detail.get("daily_breakdown")
+                            or qn_day_num > cur_max_day
                         )
-                        raw_detail = self._merge_quicknews_into_detail(raw_detail, qn_parsed, qn_url)
-                    except Exception as qn_exc:
-                        logger.debug("[%s] Quicknews enrichment skipped for '%s': %s", self.source_name, movie_title, qn_exc)
+                    )
+                    if needs_quicknews and qn_url:
+                        try:
+                            qn_html = self.fetch_html(qn_url)
+                            qn_parsed = self.parse_quicknews_day_page(
+                                qn_html,
+                                release_date=raw_detail.get("release_date"),
+                                fallback_year=raw_detail.get("release_year"),
+                            )
+                            raw_detail = self._merge_quicknews_into_detail(raw_detail, qn_parsed, qn_url)
+                        except Exception as qn_exc:
+                            logger.debug("[%s] Quicknews enrichment skipped for '%s': %s", self.source_name, movie_title, qn_exc)
 
                 # Skip small un-tracked releases that have zero box office figures anywhere on Sacnilk
                 if (

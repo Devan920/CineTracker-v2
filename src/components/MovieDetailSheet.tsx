@@ -1,15 +1,25 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowDownRight, ArrowUpRight, Calendar, Clock, X } from "lucide-react";
 import {
+  ArrowDownRight,
+  ArrowUpRight,
+  Calendar,
+  Clock,
+  ExternalLink,
+  Play,
+  X,
+} from "lucide-react";
+import {
+  compactLanguageTag,
   dedupeAndSortBreakdown,
   formatCrores,
   fullLanguageLabel,
   getInitials,
-  getLanguageBadgeClass,
   getMovieOccupancy,
   getMovieRunDay,
   getVerdictBadge,
+  resolveTrailer,
 } from "../formatters";
+import { normalizeUiError, openExternalUrl } from "../tauriClient";
 import type { DailyCollectionEntry, MovieRecord } from "../types";
 
 interface MovieDetailSheetProps {
@@ -20,20 +30,33 @@ interface MovieDetailSheetProps {
 export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
   const [selectedDay, setSelectedDay] = useState<DailyCollectionEntry | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
+  const [playingTrailer, setPlayingTrailer] = useState(false);
+  const [trailerThumbFailed, setTrailerThumbFailed] = useState(false);
+  const [trailerError, setTrailerError] = useState<string | null>(null);
 
   const breakdown = useMemo(
     () => dedupeAndSortBreakdown(movie?.daily_breakdown),
     [movie?.daily_breakdown]
   );
 
+  const trailer = useMemo(() => (movie ? resolveTrailer(movie) : null), [movie]);
+
   useEffect(() => {
     setImgFailed(false);
     setSelectedDay(null);
+    setPlayingTrailer(false);
+    setTrailerThumbFailed(false);
+    setTrailerError(null);
   }, [movie?.movie_slug]);
 
   useEffect(() => {
     setImgFailed(false);
   }, [movie?.poster_url]);
+
+  useEffect(() => {
+    setTrailerThumbFailed(false);
+    setPlayingTrailer(false);
+  }, [trailer?.youtube_id]);
 
   useEffect(() => {
     if (!movie) return;
@@ -55,198 +78,305 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
   const latestDay = breakdown.length > 0 ? breakdown[breakdown.length - 1] : null;
   const runDay = getMovieRunDay(movie, latestDay);
   const occ = getMovieOccupancy(movie, latestDay);
-  const language = fullLanguageLabel(movie.language);
-  const langBadgeClass = getLanguageBadgeClass(movie.language);
+  const fullLang = fullLanguageLabel(movie.language);
+  const langTag = compactLanguageTag(movie.language);
   const maxVal = Math.max(0.01, ...breakdown.map((d) => d.india_net_cr));
   const updatedLabel = movie.last_updated_ist ?? movie.last_updated ?? movie.last_scraped_at;
 
+  const handleOpenExternalTrailer = async (url: string) => {
+    setTrailerError(null);
+    try {
+      await openExternalUrl(url);
+    } catch (err) {
+      setTrailerError(normalizeUiError(err).message);
+    }
+  };
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4"
+      className="animate-fade-in fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-md sm:items-center sm:p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label={`${movie.title} details`}
+      aria-label={`${movie.title} box office details`}
     >
       <div
-        className="animate-sheet-up flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl border border-white/10 bg-[#0B0D14] shadow-2xl sm:rounded-3xl"
+        className="liquid-glass-sheet animate-sheet-up flex max-h-[91dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-[24px] sm:rounded-[24px] sm:border"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Drag Handle */}
-        <div className="flex justify-center pt-2.5 sm:hidden">
-          <div className="h-1 w-10 rounded-full bg-zinc-700" />
+        {/* Translucent Glass Drag Handle */}
+        <div className="flex justify-center pt-2.5 pb-1 sm:hidden">
+          <div className="h-1 w-10 rounded-full bg-white/20" />
         </div>
 
-        {/* Header */}
-        <div className="flex items-start gap-3.5 border-b border-white/[0.07] p-4">
-          <div className="h-24 w-16 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#171C2B]">
-            {movie.poster_url && !imgFailed ? (
-              <img
-                src={movie.poster_url}
-                alt={movie.title}
-                onError={() => setImgFailed(true)}
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <div className="flex h-full w-full items-center justify-center font-display text-lg font-bold text-amber-400">
-                {getInitials(movie.title)}
+        {/* Hero Summary Header */}
+        <div className="border-b border-white/[0.07] px-5 pt-3 pb-4">
+          <div className="flex items-start gap-3.5">
+            <div className="h-[74px] w-[52px] shrink-0 overflow-hidden rounded-xl border border-white/[0.1] bg-[#1C1C21]">
+              {movie.poster_url && !imgFailed ? (
+                <img
+                  src={movie.poster_url}
+                  alt={movie.title}
+                  onError={() => setImgFailed(true)}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#232329] to-[#121216] text-sm font-semibold text-zinc-300">
+                  {getInitials(movie.title)}
+                </div>
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-start justify-between gap-2">
+                <h2 className="break-words text-[19px] font-bold leading-tight tracking-[-0.02em] text-[#F4F4F5]">
+                  {movie.title}
+                </h2>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/[0.1] bg-white/[0.06] text-zinc-300 transition hover:bg-white/[0.12]"
+                  aria-label="Close details"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
-            )}
+
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span className="rounded-md border border-white/[0.1] bg-white/[0.06] px-2 py-0.5 text-[10px] font-medium text-zinc-200">
+                  {fullLang === langTag ? fullLang : `${fullLang} · ${langTag}`}
+                </span>
+                {runDay > 0 && (
+                  <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-[#A1A1AA] tabular-nums">
+                    Day {runDay}
+                  </span>
+                )}
+                <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${verdict.className}`}>
+                  {verdict.label}
+                </span>
+              </div>
+
+              {movie.release_date && (
+                <p className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-[#A1A1AA] tabular-nums">
+                  <Calendar className="h-3 w-3 shrink-0" />
+                  Released {movie.release_date}
+                </p>
+              )}
+            </div>
           </div>
 
-          <div className="min-w-0 flex-1">
-            <div className="flex items-start justify-between gap-2">
-              <h2 className="break-words font-display text-lg font-bold leading-tight text-zinc-50">
-                {movie.title}
-              </h2>
-              <button
-                type="button"
-                onClick={onClose}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.05] text-zinc-200 hover:bg-white/10"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <span className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${langBadgeClass}`}>
-                {language}
-              </span>
-              {runDay > 0 && (
-                <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200 tabular-nums">
-                  Day {runDay}
-                </span>
-              )}
-              <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${verdict.className}`}>
-                {verdict.label}
-              </span>
-            </div>
-
-            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-zinc-400">
-              {movie.release_date && (
-                <span className="inline-flex items-center gap-1 tabular-nums">
-                  <Calendar className="h-3 w-3 shrink-0" />
-                  {movie.release_date}
-                </span>
-              )}
-              <span className="inline-flex min-w-0 items-center gap-1">
-                <Clock className="h-3 w-3 shrink-0" />
-                <span className="truncate">{updatedLabel}</span>
-              </span>
-            </div>
+          {/* Prominent Worldwide & India Net Totals */}
+          <div className="mt-4 grid grid-cols-2 gap-2.5">
+            <HeroMetric
+              label="Worldwide Gross"
+              value={formatCrores(movie.worldwide_gross_cr ?? movie.india_gross_cr)}
+              accent="emerald"
+            />
+            <HeroMetric
+              label="India Net"
+              value={formatCrores(movie.india_net_cr)}
+              accent="light"
+            />
           </div>
         </div>
 
         {/* Scrollable Body */}
-        <div className="safe-bottom overscroll-contain flex-1 space-y-4 overflow-y-auto p-4">
-          <div className="grid grid-cols-2 gap-2.5">
-            <Tile label="Worldwide Gross" value={formatCrores(movie.worldwide_gross_cr)} tone="amber" />
-            <Tile label="India Net" value={formatCrores(movie.india_net_cr)} tone="emerald" />
-            <Tile label="India Gross" value={formatCrores(movie.india_gross_cr)} />
-            <Tile label="Overseas" value={formatCrores(movie.overseas_cr)} />
+        <div className="overscroll-contain flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          {/* Secondary Breakdown Row */}
+          <div className="grid grid-cols-3 gap-2">
+            <MiniMetric label="India Gross" value={formatCrores(movie.india_gross_cr, { compact: true })} />
+            <MiniMetric label="Overseas" value={formatCrores(movie.overseas_cr, { compact: true })} />
+            <MiniMetric label="Occupancy" value={occ !== null ? `${occ.toFixed(1)}%` : "—"} />
           </div>
 
-          {occ !== null && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#0E1119] px-3.5 py-2.5">
-              <span className="text-[11px] font-medium text-zinc-300">Latest Theatre Occupancy</span>
-              <div className="flex items-center gap-2">
-                <div className="h-1.5 w-20 overflow-hidden rounded-full bg-zinc-800">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-amber-400"
-                    style={{ width: `${Math.min(100, Math.max(4, occ))}%` }}
-                  />
-                </div>
-                <span className="font-mono text-xs font-bold text-emerald-300 tabular-nums">
-                  {occ.toFixed(1)}%
-                </span>
+          {/* Watch Trailer Section (Liquid-Glass YouTube Preview or Search Fallback) */}
+          {trailer && (
+            <section className="rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3.5">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <h3 className="text-[12px] font-semibold text-[#F4F4F5]">Watch Trailer</h3>
+                {trailer.watch_url && (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenExternalTrailer(trailer.watch_url!)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#A1A1AA] transition hover:text-[#F4F4F5]"
+                  >
+                    Open in YouTube
+                    <ExternalLink className="h-3 w-3" />
+                  </button>
+                )}
               </div>
-            </div>
+
+              {trailer.is_direct && trailer.youtube_id && trailer.embed_url ? (
+                <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-white/[0.09] bg-[#0B0B0E]">
+                  {playingTrailer ? (
+                    <iframe
+                      src={trailer.embed_url}
+                      title={`${movie.title} Official Trailer`}
+                      className="h-full w-full"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                      referrerPolicy="strict-origin-when-cross-origin"
+                      allowFullScreen
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setPlayingTrailer(true)}
+                      aria-label={`Play ${movie.title} official trailer`}
+                      className="group relative flex h-full w-full items-center justify-center overflow-hidden"
+                    >
+                      {trailer.thumbnail_url && !trailerThumbFailed ? (
+                        <img
+                          src={trailer.thumbnail_url}
+                          alt={`${movie.title} trailer thumbnail`}
+                          loading="lazy"
+                          onError={() => setTrailerThumbFailed(true)}
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div className="h-full w-full bg-gradient-to-br from-[#1C1C22] via-[#121216] to-[#09090B]" />
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/25 to-black/15" />
+                      <span className="absolute left-2.5 top-2.5 rounded-full border border-white/15 bg-black/55 px-2.5 py-0.5 text-[10px] font-medium text-[#F4F4F5] backdrop-blur-md">
+                        Official Trailer
+                      </span>
+                      <span className="relative flex h-12 w-12 items-center justify-center rounded-full border border-white/25 bg-white/15 text-[#F4F4F5] shadow-[0_8px_24px_rgba(0,0,0,0.45)] backdrop-blur-xl transition-transform duration-200 group-hover:scale-105 group-active:scale-95">
+                        <Play className="ml-0.5 h-5 w-5 fill-[#F4F4F5]" />
+                      </span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleOpenExternalTrailer(trailer.watch_url ?? trailer.search_url)
+                  }
+                  className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-3 text-left transition hover:border-white/[0.15] hover:bg-white/[0.06] active:scale-[0.985]"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/[0.08] text-[#F4F4F5]">
+                      <Play className="ml-0.5 h-4 w-4 fill-[#F4F4F5]" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="truncate text-[13px] font-semibold text-[#F4F4F5]">
+                        Search Trailer on YouTube
+                      </p>
+                      <p className="truncate text-[11px] text-[#A1A1AA]">
+                        Find official {fullLang === "Pan-India" ? "" : `${fullLang} `}trailer
+                      </p>
+                    </div>
+                  </div>
+                  <ExternalLink className="h-4 w-4 shrink-0 text-[#A1A1AA]" />
+                </button>
+              )}
+
+              {playingTrailer && trailer.watch_url && (
+                <p className="mt-2 text-center text-[10px] text-[#A1A1AA]">
+                  Playback restricted?{" "}
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenExternalTrailer(trailer.watch_url!)}
+                    className="font-medium text-emerald-300 underline decoration-emerald-300/40 underline-offset-2"
+                  >
+                    Watch in YouTube app
+                  </button>
+                </p>
+              )}
+
+              {trailerError && (
+                <p className="mt-2 text-[11px] text-rose-300">{trailerError}</p>
+              )}
+            </section>
           )}
 
-          {/* Interactive Bar Chart */}
-          <div className="rounded-2xl border border-white/[0.07] bg-[#0E1119] p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-display text-xs font-bold text-zinc-100">
-                Day-Wise Trend
-              </span>
-              <span className="font-mono text-[10px] text-amber-300 tabular-nums">
-                {selectedDay
-                  ? `${selectedDay.day === 0 ? "Pre" : `Day ${selectedDay.day}`}: ${formatCrores(selectedDay.india_net_cr, { compact: true })}${
-                      selectedDay.occupancy_pct !== null ? ` · ${selectedDay.occupancy_pct.toFixed(1)}% occ` : ""
-                    }`
-                  : "Tap any bar"}
-              </span>
-            </div>
+          {/* Minimal Interactive Bar Trend */}
+          {breakdown.length > 0 && (
+            <div className="rounded-2xl border border-white/[0.07] bg-white/[0.03] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-[#F4F4F5]">Daily Trend</span>
+                <span className="text-[11px] font-medium text-[#A1A1AA] tabular-nums">
+                  {selectedDay
+                    ? `${selectedDay.day === 0 ? "Preview" : `Day ${selectedDay.day}`} · ${formatCrores(
+                        selectedDay.india_net_cr,
+                        { compact: true }
+                      )}${selectedDay.occupancy_pct !== null ? ` · ${selectedDay.occupancy_pct.toFixed(1)}%` : ""}`
+                    : "Tap a bar"}
+                </span>
+              </div>
 
-            {breakdown.length > 0 ? (
-              <div className="no-scrollbar mt-3 flex h-32 items-end gap-1.5 overflow-x-auto pb-1">
+              <div className="no-scrollbar mt-3 flex h-24 items-end gap-1.5 overflow-x-auto pb-1">
                 {breakdown.map((d) => {
-                  const pct = Math.max(8, Math.round((Math.max(0, d.india_net_cr) / maxVal) * 100));
+                  const pct = Math.max(10, Math.round((Math.max(0, d.india_net_cr) / maxVal) * 100));
                   const active = selectedDay?.day === d.day;
                   return (
                     <button
                       type="button"
                       key={d.day}
                       onClick={() => setSelectedDay(d)}
-                      aria-label={`Day ${d.day}: ${formatCrores(d.india_net_cr, { compact: true })}`}
-                      className="flex h-full min-w-[28px] flex-1 flex-col items-center justify-end gap-1"
+                      aria-label={`${d.day === 0 ? "Preview" : `Day ${d.day}`}: ${formatCrores(d.india_net_cr, {
+                        compact: true,
+                      })}`}
+                      className="flex h-full min-w-[24px] flex-1 flex-col items-center justify-end gap-1"
                     >
                       <div className="flex w-full flex-1 items-end">
                         <div
-                          className={`w-full rounded-t-md transition-colors ${
-                            active
-                              ? "bg-gradient-to-t from-amber-500 to-amber-300"
-                              : "bg-gradient-to-t from-emerald-600/80 to-emerald-400"
+                          className={`w-full rounded-t-[5px] transition-colors ${
+                            active ? "bg-[#10B981]" : "bg-white/25 hover:bg-white/40"
                           }`}
                           style={{ height: `${pct}%` }}
                         />
                       </div>
-                      <span className="font-mono text-[9px] text-zinc-400 tabular-nums">
+                      <span className="text-[9px] text-[#A1A1AA] tabular-nums">
                         {d.day === 0 ? "Pre" : `D${d.day}`}
                       </span>
                     </button>
                   );
                 })}
               </div>
-            ) : (
-              <p className="py-5 text-center text-xs text-zinc-400">
-                No day-wise breakdown available yet.
-              </p>
-            )}
-          </div>
+            </div>
+          )}
 
-          {/* Day-by-Day Table */}
-          {breakdown.length > 0 && (
-            <div className="overflow-hidden rounded-2xl border border-white/[0.07] bg-[#0E1119]">
+          {/* Day-by-Day Collection Table */}
+          <div className="overflow-hidden rounded-2xl border border-white/[0.07] bg-white/[0.03]">
+            <div className="border-b border-white/[0.06] px-4 py-2.5">
+              <h3 className="text-[12px] font-semibold text-[#F4F4F5]">Day-by-Day Collections</h3>
+            </div>
+
+            {breakdown.length > 0 ? (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[300px] text-left text-[11px]">
-                  <thead className="border-b border-white/[0.06] bg-white/[0.02] text-[9px] uppercase tracking-wider text-zinc-400">
+                <table className="w-full min-w-[300px] text-left text-[12px]">
+                  <thead className="border-b border-white/[0.06] text-[10px] font-medium uppercase tracking-[0.04em] text-[#A1A1AA]">
                     <tr>
-                      <th className="px-3 py-2">Day</th>
-                      <th className="px-3 py-2">Date</th>
-                      <th className="px-3 py-2 text-right">India Net</th>
-                      <th className="px-3 py-2 text-right">Δ%</th>
-                      <th className="px-3 py-2 text-right">Occ</th>
+                      <th className="px-4 py-2.5">Day</th>
+                      <th className="px-3 py-2.5">Date</th>
+                      <th className="px-3 py-2.5 text-right">India Net</th>
+                      <th className="px-3 py-2.5 text-right">Trend</th>
+                      <th className="px-4 py-2.5 text-right">Occ</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04] font-mono tabular-nums">
+                  <tbody className="divide-y divide-white/[0.05] tabular-nums">
                     {breakdown.map((d) => (
-                      <tr key={d.day} className={selectedDay?.day === d.day ? "bg-amber-500/10" : undefined}>
-                        <td className="whitespace-nowrap px-3 py-2 font-semibold text-zinc-200">
+                      <tr
+                        key={d.day}
+                        onClick={() => setSelectedDay(d)}
+                        className={`cursor-pointer transition-colors ${
+                          selectedDay?.day === d.day ? "bg-[#10B981]/[0.09]" : "hover:bg-white/[0.03]"
+                        }`}
+                      >
+                        <td className="whitespace-nowrap px-4 py-2.5 font-medium text-[#F4F4F5]">
                           {d.day === 0 ? "Pre" : `Day ${d.day}`}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-zinc-400">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-[11px] text-[#A1A1AA]">
                           {d.date ?? "—"}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-right font-semibold text-zinc-100">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right font-semibold text-[#F4F4F5]">
                           {formatCrores(d.india_net_cr, { compact: true })}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-right">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right text-[11px]">
                           {d.change_pct !== null ? (
                             <span
-                              className={`inline-flex items-center justify-end ${
-                                d.change_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                              className={`inline-flex items-center justify-end font-medium ${
+                                d.change_pct >= 0 ? "text-emerald-400" : "text-amber-400"
                               }`}
                             >
                               {d.change_pct >= 0 ? (
@@ -257,10 +387,10 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
                               {Math.abs(d.change_pct).toFixed(0)}%
                             </span>
                           ) : (
-                            <span className="text-zinc-500">—</span>
+                            <span className="text-zinc-600">—</span>
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-right text-emerald-300">
+                        <td className="whitespace-nowrap px-4 py-2.5 text-right text-[11px] text-zinc-300">
                           {d.occupancy_pct !== null ? `${d.occupancy_pct.toFixed(0)}%` : "—"}
                         </td>
                       </tr>
@@ -268,40 +398,65 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
                   </tbody>
                 </table>
               </div>
-            </div>
-          )}
+            ) : (
+              <p className="px-4 py-8 text-center text-xs text-[#A1A1AA]">
+                No day-wise collection breakdown available yet.
+              </p>
+            )}
+          </div>
 
           {movie.cast_summary && (
-            <div className="rounded-2xl border border-white/[0.07] bg-[#0E1119] p-3.5">
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+            <div className="rounded-2xl border border-white/[0.07] bg-white/[0.03] px-4 py-3">
+              <p className="text-[10px] font-medium uppercase tracking-[0.04em] text-[#A1A1AA]">
                 Cast
               </p>
-              <p className="mt-1 text-xs leading-relaxed text-zinc-200">{movie.cast_summary}</p>
+              <p className="mt-1 text-[12px] leading-relaxed text-zinc-200">{movie.cast_summary}</p>
             </div>
           )}
+        </div>
+
+        {/* Exact Last Updated Footer */}
+        <div className="safe-bottom border-t border-white/[0.07] bg-[#0D0D10]/90 px-5 pt-3">
+          <p className="flex items-center justify-center gap-1.5 text-[11px] text-[#A1A1AA] tabular-nums">
+            <Clock className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />
+            <span className="truncate">Last Updated: {updatedLabel}</span>
+          </p>
         </div>
       </div>
     </div>
   );
 }
 
-function Tile({
+function HeroMetric({
   label,
   value,
-  tone,
+  accent,
 }: {
   label: string;
   value: string;
-  tone?: "amber" | "emerald";
+  accent: "emerald" | "light";
 }) {
-  const c =
-    tone === "amber" ? "text-amber-300" : tone === "emerald" ? "text-emerald-300" : "text-zinc-100";
   return (
-    <div className="min-w-0 rounded-xl border border-white/[0.07] bg-[#0E1119] p-3">
-      <p className="truncate text-[9px] font-semibold uppercase tracking-wider text-zinc-400">
+    <div className="min-w-0 rounded-2xl border border-white/[0.07] bg-white/[0.04] px-3.5 py-3">
+      <p className="truncate text-[10px] font-medium uppercase tracking-[0.04em] text-[#A1A1AA]">
         {label}
       </p>
-      <p className={`mt-1 truncate font-mono text-[15px] font-bold tabular-nums ${c}`}>{value}</p>
+      <p
+        className={`mt-1 truncate text-[18px] font-bold tracking-[-0.02em] tabular-nums ${
+          accent === "emerald" ? "text-emerald-300" : "text-[#F4F4F5]"
+        }`}
+      >
+        {value}
+      </p>
+    </div>
+  );
+}
+
+function MiniMetric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0 rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5">
+      <p className="truncate text-[10px] text-[#A1A1AA]">{label}</p>
+      <p className="mt-0.5 truncate text-[13px] font-semibold text-[#F4F4F5] tabular-nums">{value}</p>
     </div>
   );
 }

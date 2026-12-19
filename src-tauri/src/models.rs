@@ -65,6 +65,8 @@ pub struct MovieRecord {
     #[serde(default)]
     pub trailer_youtube_id: Option<String>,
     #[serde(default)]
+    pub trailer_url: Option<String>,
+    #[serde(default)]
     pub director: Option<String>,
     #[serde(default)]
     pub synopsis: Option<String>,
@@ -279,6 +281,17 @@ pub struct UpdateProgressEvent {
     pub total_bytes: Option<u64>,
     pub percent: u8,
     pub message: String,
+}
+
+/// Resolved trailer metadata returned to the Movie Detail Bottom Sheet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrailerInfo {
+    pub youtube_id: Option<String>,
+    pub watch_url: Option<String>,
+    pub embed_url: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub search_url: String,
+    pub is_direct: bool,
 }
 
 #[cfg(test)]

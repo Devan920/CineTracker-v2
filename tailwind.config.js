@@ -5,17 +5,25 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ["Inter", "system-ui", "-apple-system", "sans-serif"],
-        display: ["Space Grotesk", "Inter", "system-ui", "sans-serif"],
+        sans: [
+          "Inter",
+          "-apple-system",
+          "BlinkMacSystemFont",
+          "SF Pro Display",
+          "Segoe UI",
+          "Roboto",
+          "system-ui",
+          "sans-serif",
+        ],
         mono: ["JetBrains Mono", "ui-monospace", "monospace"],
       },
       colors: {
         obsidian: {
-          950: "#090A0F",
-          900: "#0E1119",
-          850: "#121622",
-          800: "#171C2B",
-          700: "#22293D",
+          950: "#09090B",
+          900: "#101013",
+          850: "#141417",
+          800: "#1A1A1E",
+          700: "#27272A",
         },
       },
     },

@@ -11,6 +11,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 from bs4 import BeautifulSoup
+import httpx
 from playwright.sync_api import Response as PlaywrightResponse
 from playwright.sync_api import sync_playwright
 
@@ -51,6 +52,7 @@ class XTrackerScraper(BaseScraper):
             selectors={},
         )
         super().__init__(settings=settings, source_config=effective_source_cfg)
+        self._dead_mirrors: set[str] = set()
 
         discovered_titles = list(known_titles) if known_titles is not None else self._load_known_titles()
         self.tweet_parser = TweetParser(
@@ -316,16 +318,40 @@ class XTrackerScraper(BaseScraper):
         return tweets
 
     def _safe_curl_get(self, url: str) -> tuple[int, str]:
-        """Single lightweight curl_cffi request that never throws on 429/403."""
+        """Fast lightweight httpx primary + curl_cffi GET returning (status_code, body) without stalling."""
+        remaining = self._remaining_budget_sec()
+        if remaining is not None and remaining <= 1.0:
+            return 0, ""
         self._sleep_jitter()
-        session = self._get_session()
+        timeout_sec = self._effective_http_timeout(2.5)
         headers = self._random_headers(referer="https://x.com")
+
+        # Try lightweight httpx first (avoids libcurl DNS timeouts)
+        try:
+            client = self._get_httpx_client()
+            h_resp = client.get(
+                url,
+                headers=headers,
+                timeout=httpx.Timeout(connect=timeout_sec, read=timeout_sec, write=timeout_sec, pool=timeout_sec),
+            )
+            h_status = h_resp.status_code
+            h_body = h_resp.text or ""
+            if h_status in {200, 404, 429, 451} or h_body:
+                return h_status, h_body
+        except Exception as exc:
+            logger.debug("[x] httpx request error on %s: %s", url, exc)
+
+        # Fallback to curl_cffi TLS impersonation ONLY if plenty of budget remains
+        rem_after = self._remaining_budget_sec()
+        if rem_after is not None and rem_after <= 2.5:
+            return 0, ""
+        session = self._get_session()
         try:
             resp = session.get(
                 url,
                 headers=headers,
                 impersonate="chrome",
-                timeout=self.settings.request_timeout_sec,
+                timeout=min(timeout_sec, 2.5),
                 allow_redirects=True,
             )
             return resp.status_code, resp.text or ""
@@ -334,7 +360,11 @@ class XTrackerScraper(BaseScraper):
             return 0, ""
 
     def _fetch_tier1_syndication_and_mirrors(self, handle: str) -> list[dict[str, Any]]:
-        """Tier 1: Syndication timeline endpoint followed by X_NITTER_INSTANCES mirrors."""
+        """Tier 1: Lightweight HTTP syndication timeline followed by healthy Nitter mirrors."""
+        remaining = self._remaining_budget_sec()
+        if remaining is not None and remaining <= 2.0:
+            return []
+
         synd_url = self.x_config.syndication_url_template.format(handle=handle)
         status, body = self._safe_curl_get(synd_url)
         if status == 200 and body:
@@ -346,8 +376,18 @@ class XTrackerScraper(BaseScraper):
             logger.debug("[x] Syndication HTTP %s for @%s; trying fallback mirrors.", status, handle)
 
         for instance in self.settings.x_nitter_instances:
+            if instance in self._dead_mirrors:
+                continue
+            rem = self._remaining_budget_sec()
+            if rem is not None and rem <= 2.0:
+                break
+
             rss_url = f"{instance}/{handle}/rss"
             r_status, r_body = self._safe_curl_get(rss_url)
+            if r_status == 0 or r_status in {403, 451, 502, 503}:
+                self._dead_mirrors.add(instance)
+                logger.debug("[x] Marking mirror %s unavailable (status=%s)", instance, r_status)
+                continue
             if r_status == 200 and "<item>" in r_body:
                 tweets = self.parse_nitter_rss(r_body, handle=handle)
                 if tweets:
@@ -447,11 +487,11 @@ class XTrackerScraper(BaseScraper):
             self._browser = self._playwright.chromium.launch(
                 headless=True,
                 args=[
-                    "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
                     "--single-process",
+                    "--no-zygote",
                 ],
             )
 
@@ -556,14 +596,35 @@ class XTrackerScraper(BaseScraper):
                         }
                     )
         finally:
-            context.close()
+            try:
+                context.close()
+            except Exception:
+                pass
+            if self._browser is not None:
+                try:
+                    self._browser.close()
+                except Exception:
+                    pass
+                self._browser = None
+            if self._playwright is not None:
+                try:
+                    self._playwright.stop()
+                except Exception:
+                    pass
+                self._playwright = None
 
         return captured_tweets
 
     def _fetch_tweets_for_handle(self, handle: str) -> list[dict[str, Any]]:
         tweets = self._fetch_tier1_syndication_and_mirrors(handle)
         if not tweets:
-            tweets = self._fetch_tier2_playwright_graphql(handle)
+            if self.settings.use_playwright:
+                tweets = self._fetch_tier2_playwright_graphql(handle)
+            else:
+                logger.info(
+                    "[x] Skipping Playwright GraphQL fallback for @%s (USE_PLAYWRIGHT=false)",
+                    handle,
+                )
         return tweets
 
     # ------------------------------------------------------------------
@@ -710,6 +771,10 @@ class XTrackerScraper(BaseScraper):
         req_lang_lower = (language or "all").strip().lower()
 
         for handle, default_lang in handles:
+            rem = self._remaining_budget_sec()
+            if rem is not None and rem <= 1.0:
+                logger.info("[x] Budget %.1fs left; stopping remaining X handle scans cleanly.", rem)
+                break
             try:
                 tweets = self._fetch_tweets_for_handle(handle)
                 metrics["category_pages_fetched"] += 1

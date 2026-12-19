@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from supabase import Client, create_client
@@ -146,11 +147,14 @@ class SupabaseSync:
 
         slugs = [r.movie_slug for r in deduped]
         existing_by_slug = self._fetch_existing_rows(slugs)
+        sync_now_iso = datetime.now(timezone.utc).isoformat()
 
         locked_slugs: set[str] = set()
         upsert_payloads: list[dict[str, Any]] = []
         for record in deduped:
             payload = record.to_supabase_dict()
+            # Always refresh last_scraped_at to current UTC check time even if financials are unchanged
+            payload["last_scraped_at"] = sync_now_iso
             # White-label primary_source in persisted Supabase rows (e.g., sacnilk -> cinetracker_bo)
             payload["primary_source"] = sanitize_source_name(payload.get("primary_source"))
             # Normalize blank date strings to None for PostgreSQL DATE column compatibility

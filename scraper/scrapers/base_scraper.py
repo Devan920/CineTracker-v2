@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 from urllib.parse import urljoin
 
+import httpx
 from bs4 import BeautifulSoup, Tag
 from curl_cffi import requests as cffi_requests
 from lxml import html as lxml_html
@@ -100,9 +101,32 @@ class BaseScraper(ABC):
         self.base_url = self.source_config.base_url.rstrip("/")
         self.selectors = self.source_config.selectors
         self._session: cffi_requests.Session | None = None
+        self._httpx_client: httpx.Client | None = None
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._request_count = 0
+        self._deadline_mono: float | None = None
+
+    def set_deadline(self, deadline_mono: float | None) -> None:
+        """Set a monotonic clock deadline for cooperative timeout enforcement."""
+        self._deadline_mono = deadline_mono
+
+    def _remaining_budget_sec(self) -> float | None:
+        if self._deadline_mono is None:
+            return None
+        return max(0.0, self._deadline_mono - time.monotonic())
+
+    def _check_deadline(self, action: str = "") -> None:
+        remaining = self._remaining_budget_sec()
+        if remaining is not None and remaining <= 0.0:
+            raise TimeoutError(f"Scrape timeout budget exhausted{f' ({action})' if action else ''}")
+
+    def _effective_http_timeout(self, default_max: float = 4.5) -> float:
+        timeout = min(float(self.settings.request_timeout_sec), default_max)
+        remaining = self._remaining_budget_sec()
+        if remaining is not None:
+            timeout = min(timeout, max(1.2, remaining - 0.3))
+        return timeout
 
     def __enter__(self) -> "BaseScraper":
         return self
@@ -111,13 +135,20 @@ class BaseScraper(ABC):
         self.close()
 
     def close(self) -> None:
-        """Close persistent HTTP session and Playwright browser if initialized."""
+        """Close persistent HTTP sessions and Playwright browser if initialized."""
         if self._session is not None:
             try:
                 self._session.close()
             except Exception:
                 pass
             self._session = None
+
+        if self._httpx_client is not None:
+            try:
+                self._httpx_client.close()
+            except Exception:
+                pass
+            self._httpx_client = None
 
         if self._browser is not None:
             try:
@@ -138,6 +169,14 @@ class BaseScraper(ABC):
             self._session = cffi_requests.Session()
         return self._session
 
+    def _get_httpx_client(self) -> httpx.Client:
+        if self._httpx_client is None:
+            self._httpx_client = httpx.Client(
+                follow_redirects=True,
+                timeout=self._effective_http_timeout(12.0),
+            )
+        return self._httpx_client
+
     @staticmethod
     def _random_headers(referer: str | None = None) -> dict[str, str]:
         ua = random.choice(_USER_AGENTS)
@@ -157,12 +196,17 @@ class BaseScraper(ABC):
         return headers
 
     def _sleep_jitter(self) -> None:
-        """Apply randomized delay between requests (1.5s - 4.0s default) to prevent throttling."""
+        """Apply randomized delay between requests, bounded tightly when deadline is active."""
         if self._request_count == 0:
             self._request_count += 1
             return
         self._request_count += 1
         delay = random.uniform(self.settings.min_delay_sec, self.settings.max_delay_sec)
+        if self._deadline_mono is not None:
+            remaining = self._remaining_budget_sec() or 0.0
+            if remaining <= 2.0:
+                return
+            delay = min(delay, 0.15)
         if delay > 0:
             time.sleep(delay)
 
@@ -182,7 +226,7 @@ class BaseScraper(ABC):
             url,
             headers=headers,
             impersonate=impersonate,
-            timeout=self.settings.request_timeout_sec,
+            timeout=self._effective_http_timeout(3.5),
             allow_redirects=True,
         )
 
@@ -203,8 +247,35 @@ class BaseScraper(ABC):
 
         return text
 
+    def _fetch_with_httpx(self, url: str) -> str:
+        """Lightweight httpx HTTP+BeautifulSoup fallback avoiding heavy Chromium launch."""
+        client = self._get_httpx_client()
+        headers = self._random_headers(referer=self.base_url)
+        headers["Sec-Fetch-Dest"] = "document"
+        headers["Sec-Fetch-Mode"] = "navigate"
+        headers["Sec-Fetch-Site"] = "same-origin"
+
+        eff_t = self._effective_http_timeout(4.5)
+        response = client.get(
+            url,
+            headers=headers,
+            timeout=httpx.Timeout(connect=min(3.5, eff_t), read=eff_t, write=eff_t, pool=eff_t),
+        )
+        text = response.text or ""
+        if self._is_challenge_response(response.status_code, text):
+            raise _ChallengeOrBlockedError(
+                f"httpx blocked/challenge (HTTP {response.status_code}) on {url}"
+            )
+        if response.status_code >= 500 or response.status_code == 408:
+            raise _TransientHttpError(f"httpx HTTP {response.status_code} on {url}")
+        if response.status_code >= 400:
+            raise FetchError(f"httpx HTTP {response.status_code} fetching {url}")
+        if not text.strip():
+            raise _TransientHttpError(f"Empty httpx response body from {url}")
+        return text
+
     def _fetch_with_playwright(self, url: str) -> str:
-        """Headless Chromium fallback when curl_cffi encounters 403 or Cloudflare JS challenge."""
+        """Headless Chromium fallback ONLY when USE_PLAYWRIGHT=true."""
         logger.warning("Engaging headless Playwright fallback for %s", url)
         if self._playwright is None:
             self._playwright = sync_playwright().start()
@@ -212,11 +283,11 @@ class BaseScraper(ABC):
             self._browser = self._playwright.chromium.launch(
                 headless=True,
                 args=[
-                    "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
                     "--single-process",
+                    "--no-zygote",
                 ],
             )
 
@@ -235,10 +306,9 @@ class BaseScraper(ABC):
                 wait_until="domcontentloaded",
                 timeout=self.settings.playwright_timeout_ms,
             )
-            # Allow JS challenge / dynamic table hydration to settle briefly
-            page.wait_for_timeout(2500)
+            page.wait_for_timeout(1500)
             try:
-                page.wait_for_load_state("networkidle", timeout=8000)
+                page.wait_for_load_state("networkidle", timeout=5000)
             except Exception:
                 pass
 
@@ -250,7 +320,23 @@ class BaseScraper(ABC):
                 )
             return content
         finally:
-            context.close()
+            try:
+                context.close()
+            except Exception:
+                pass
+            # Immediately release Chromium process on constrained containers
+            if self._browser is not None:
+                try:
+                    self._browser.close()
+                except Exception:
+                    pass
+                self._browser = None
+            if self._playwright is not None:
+                try:
+                    self._playwright.stop()
+                except Exception:
+                    pass
+                self._playwright = None
 
     def _log_retry(self, retry_state: RetryCallState) -> None:
         exc = retry_state.outcome.exception() if retry_state.outcome else None
@@ -262,11 +348,14 @@ class BaseScraper(ABC):
         )
 
     def fetch_html(self, url: str) -> str:
-        """Fetch raw HTML using curl_cffi with exponential backoff and Playwright fallback."""
+        """Fetch raw HTML using lightweight httpx primary -> curl_cffi TLS fallback -> opt-in Playwright."""
+        self._check_deadline(url)
         self._sleep_jitter()
 
+        max_attempts = 1 if self._deadline_mono is not None else self.settings.retry_max_attempts
+
         @retry(
-            stop=stop_after_attempt(self.settings.retry_max_attempts),
+            stop=stop_after_attempt(max_attempts),
             wait=wait_exponential(
                 multiplier=self.settings.retry_base_delay_sec,
                 min=self.settings.retry_base_delay_sec,
@@ -276,9 +365,10 @@ class BaseScraper(ABC):
             before_sleep=self._log_retry,
             reraise=True,
         )
-        def _attempt_primary() -> str:
+        def _attempt_httpx_primary() -> str:
+            self._check_deadline(url)
             try:
-                return self._fetch_with_curl_cffi(url)
+                return self._fetch_with_httpx(url)
             except _ChallengeOrBlockedError:
                 raise
             except _TransientHttpError:
@@ -286,13 +376,39 @@ class BaseScraper(ABC):
             except FetchError:
                 raise
             except Exception as exc:
-                raise _TransientHttpError(f"curl_cffi network error on {url}: {exc}") from exc
+                raise _TransientHttpError(f"httpx network error on {url}: {exc}") from exc
 
         try:
-            return _attempt_primary()
-        except _ChallengeOrBlockedError as challenge_exc:
-            logger.info("[%s] %s -> switching to Playwright", self.source_name, challenge_exc)
-            return self._fetch_with_playwright(url)
+            return _attempt_httpx_primary()
+        except (_ChallengeOrBlockedError, _TransientHttpError) as httpx_exc:
+            logger.info("[%s] %s -> trying curl_cffi TLS impersonation fallback", self.source_name, httpx_exc)
+            try:
+                return self._fetch_with_curl_cffi(url)
+            except (_ChallengeOrBlockedError, _TransientHttpError) as cffi_exc:
+                if self.settings.use_playwright:
+                    logger.info(
+                        "[%s] curl_cffi fallback failed (%s) -> USE_PLAYWRIGHT=true, launching Chromium",
+                        self.source_name,
+                        cffi_exc,
+                    )
+                    return self._fetch_with_playwright(url)
+                logger.warning(
+                    "[%s] Lightweight HTTP (httpx & curl_cffi) failed for %s and Playwright disabled (USE_PLAYWRIGHT=false): %s",
+                    self.source_name,
+                    url,
+                    cffi_exc,
+                )
+                raise FetchError(
+                    f"Lightweight HTTP blocked/failed on {url} (Playwright disabled): {cffi_exc}"
+                ) from cffi_exc
+            except FetchError:
+                raise
+            except Exception as cffi_err:
+                if self.settings.use_playwright:
+                    return self._fetch_with_playwright(url)
+                raise FetchError(
+                    f"Lightweight HTTP failed on {url} (Playwright disabled): {cffi_err}"
+                ) from cffi_err
 
     # ------------------------------------------------------------------
     # Config-driven CSS / XPath selector helpers
@@ -349,14 +465,22 @@ class BaseScraper(ABC):
         return urljoin(f"{self.base_url}/", href)
 
     def get_category_urls(self, language: str | None = None) -> list[tuple[str, str]]:
-        """Return [(category_language, url), ...] filtered by requested language."""
+        """Return [(category_language, url), ...] filtered and deduplicated when language=='all'."""
         categories = self.source_config.categories
         if not language or language.strip().lower() == "all":
-            pairs: list[tuple[str, str]] = []
+            url_langs: dict[str, list[str]] = {}
+            ordered_urls: list[str] = []
             for cat_lang, urls in categories.items():
                 for u in urls:
-                    pairs.append((cat_lang, u))
-            return pairs
+                    if u not in url_langs:
+                        url_langs[u] = []
+                        ordered_urls.append(u)
+                    if cat_lang not in url_langs[u]:
+                        url_langs[u].append(cat_lang)
+            return [
+                ("all" if len(url_langs[u]) > 1 else url_langs[u][0], u)
+                for u in ordered_urls
+            ]
 
         req_lower = language.strip().lower()
         matched_pairs: list[tuple[str, str]] = []
@@ -413,6 +537,15 @@ class BaseScraper(ABC):
         candidates_by_key: dict[str, dict[str, Any]] = {}
 
         for cat_lang, url in category_urls:
+            remaining = self._remaining_budget_sec()
+            if remaining is not None and (remaining <= 1.0 or (remaining <= 2.5 and candidates_by_key)):
+                logger.info(
+                    "[%s] Budget %.1fs left; proceeding with %d candidates.",
+                    self.source_name,
+                    remaining,
+                    len(candidates_by_key),
+                )
+                break
             try:
                 logger.info("[%s] Fetching %s listing: %s", self.source_name, cat_lang, url)
                 html = self.fetch_html(url)
@@ -429,6 +562,9 @@ class BaseScraper(ABC):
                                 existing_item[k] = v
                     if limit and len(candidates_by_key) >= limit and language and language.lower() != "all":
                         break
+            except TimeoutError as exc:
+                logger.info("[%s] Stopping listing fetch cleanly on timeout budget: %s", self.source_name, exc)
+                break
             except Exception as exc:
                 metrics["movie_errors"] += 1
                 logger.error(
@@ -458,6 +594,14 @@ class BaseScraper(ABC):
         for item in candidates:
             movie_title = item.get("title", "Unknown")
             detail_url = item.get("detail_url")
+            remaining = self._remaining_budget_sec()
+            if detail_url and not item.get("has_inline_full_record") and remaining is not None and remaining <= 1.5:
+                logger.info(
+                    "[%s] Budget %.1fs left; skipping remaining detail pages.",
+                    self.source_name,
+                    remaining,
+                )
+                continue
             try:
                 if item.get("has_inline_full_record") and not detail_url:
                     raw_detail = dict(item)

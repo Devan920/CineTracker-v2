@@ -256,11 +256,11 @@ class KoimoiScraper(BaseScraper):
                         "detail_url": full_url,
                         "has_inline_full_record": False,
                         "title": movie_title,
-                        "language": lang_hint or eff_lang,
+                        "language": lang_hint or (None if eff_lang.lower() == "all" else eff_lang) or "Hindi",
                         "release_year": current_year,
                     }
                 )
-                if len(seen_article_urls) >= 12:
+                if len(seen_article_urls) >= 6:
                     break
 
         return candidates

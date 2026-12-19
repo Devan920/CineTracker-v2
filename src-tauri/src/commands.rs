@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{Duration, Utc};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Notify, RwLock};
 
 use crate::cache::LocalCache;
@@ -12,10 +12,13 @@ use crate::config::AppConfig;
 use crate::error::{AppError, UiError};
 use crate::models::{
     AppSettings, DashboardSnapshot, LastUpdatedInfo, LocalCacheSnapshot, MovieRecord,
-    SupabaseSyncStats, SyncLogEntry, SyncProgressEvent, SyncReport, UpdateInfo,
+    SupabaseSyncStats, SyncLogEntry, SyncProgressEvent, SyncReport, TrailerInfo, UpdateInfo,
     UpdateProgressEvent,
 };
-use crate::normalizer::{format_utc_to_ist, now_utc_and_ist};
+use crate::normalizer::{
+    build_youtube_search_url, build_youtube_watch_url, extract_youtube_video_id, format_utc_to_ist,
+    now_utc_and_ist,
+};
 use crate::scraper::SacnilkScraper;
 use crate::supabase::SupabaseClient;
 use crate::updater;
@@ -613,8 +616,17 @@ pub async fn download_and_install_update(
         )));
     }
 
+    // Download specifically into the app's private cache dir (exposed via FileProvider <cache-path>),
+    // falling back to app_data_dir (<files-path>) — never restricted public Scoped Storage.
+    let download_root = app
+        .path()
+        .app_cache_dir()
+        .ok()
+        .or_else(|| app.path().app_data_dir().ok())
+        .unwrap_or_else(|| state.cache.base_dir().to_path_buf());
+
     let app_prog = app.clone();
-    let result = updater::download_and_install_apk(&info, state.cache.base_dir(), move |ev| {
+    let result = updater::download_and_install_apk(&info, &download_root, move |ev| {
         let _ = app_prog.emit("updater://progress", &ev);
     })
     .await;
@@ -670,6 +682,48 @@ pub async fn update_settings(
     Ok(state.snapshot().await)
 }
 
+#[tauri::command]
+pub fn resolve_movie_trailer(
+    title: String,
+    language: String,
+    trailer_url: Option<String>,
+    trailer_youtube_id: Option<String>,
+) -> TrailerInfo {
+    let youtube_id = trailer_youtube_id
+        .as_deref()
+        .and_then(extract_youtube_video_id)
+        .or_else(|| trailer_url.as_deref().and_then(extract_youtube_video_id));
+
+    let search_url = build_youtube_search_url(&title, &language);
+    if let Some(id) = youtube_id {
+        TrailerInfo {
+            watch_url: Some(build_youtube_watch_url(&id)),
+            embed_url: Some(format!(
+                "https://www.youtube-nocookie.com/embed/{id}?autoplay=1&rel=0&modestbranding=1&playsinline=1"
+            )),
+            thumbnail_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
+            youtube_id: Some(id),
+            search_url,
+            is_direct: true,
+        }
+    } else {
+        TrailerInfo {
+            youtube_id: None,
+            watch_url: trailer_url
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+            embed_url: None,
+            thumbnail_url: None,
+            search_url,
+            is_direct: false,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), UiError> {
+    updater::open_external_url(&url).map_err(UiError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +741,7 @@ mod tests {
             poster_url: None,
             backdrop_url: None,
             trailer_youtube_id: None,
+            trailer_url: None,
             director: None,
             synopsis: None,
             cast_summary: None,

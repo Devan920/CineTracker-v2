@@ -48,6 +48,11 @@ static PART_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TRAILING_ROMAN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(ii|iii|iv|v|vi|vii|viii|ix|x)$").unwrap());
+static YOUTUBE_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:youtu\.be/|youtube(?:-nocookie)?\.com/(?:watch\?.*?v=|embed/|shorts/|live/))([A-Za-z0-9_-]{11})").unwrap()
+});
+static BARE_YOUTUBE_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").unwrap());
 static NON_ALNUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9\s]").unwrap());
 static MULTI_DASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-{2,}").unwrap());
 static DIGITS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d").unwrap());
@@ -394,6 +399,38 @@ pub fn format_utc_to_ist(utc_iso: &str) -> Option<String> {
     )
 }
 
+/// Extract a canonical 11-character YouTube video ID from a raw ID or YouTube URL.
+pub fn extract_youtube_video_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if BARE_YOUTUBE_ID_RE.is_match(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    YOUTUBE_ID_RE
+        .captures(trimmed)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+/// Build a canonical YouTube watch URL from an 11-character video ID.
+pub fn build_youtube_watch_url(video_id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={video_id}")
+}
+
+/// Build a clean YouTube search URL when an exact trailer ID isn't stored yet.
+pub fn build_youtube_search_url(title: &str, language: &str) -> String {
+    let clean_title = collapse_ws(title);
+    let lang = language.trim().to_lowercase();
+    let query = match lang.as_str() {
+        "" | "pan-india" | "pan india" | "unknown" => format!("{clean_title} official trailer"),
+        other => format!("{clean_title} official {other} trailer"),
+    };
+    let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    format!("https://www.youtube.com/results?search_query={encoded}")
+}
+
 /// Humanize a Sacnilk URL slug such as `"Aadu_3_2026"` -> `"Aadu 3"`.
 pub fn humanize_movie_slug(raw_slug: &str) -> String {
     static TRAILING_YR: LazyLock<Regex> =
@@ -481,5 +518,37 @@ mod tests {
             Some("19 Dec 2026, 01:45 AM IST".to_string())
         );
         assert_eq!(format_utc_to_ist("invalid-date"), None);
+    }
+
+    #[test]
+    fn extracts_youtube_ids_and_builds_trailer_urls() {
+        assert_eq!(
+            extract_youtube_video_id("dQw4w9WgXcQ"),
+            Some("dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/watch?v=AbCdEfGhI12&t=15s"),
+            Some("AbCdEfGhI12".to_string())
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://youtu.be/XyZ98765432?si=abc"),
+            Some("XyZ98765432".to_string())
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube-nocookie.com/embed/1234567890a"),
+            Some("1234567890a".to_string())
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/results?search_query=test"),
+            None
+        );
+        assert_eq!(
+            build_youtube_search_url("Aadu 3", "Malayalam"),
+            "https://www.youtube.com/results?search_query=Aadu+3+official+malayalam+trailer"
+        );
+        assert_eq!(
+            build_youtube_search_url("Kalki 2898 AD", "Pan-India"),
+            "https://www.youtube.com/results?search_query=Kalki+2898+AD+official+trailer"
+        );
     }
 }

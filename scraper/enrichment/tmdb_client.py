@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -161,7 +162,7 @@ class TMDBClient:
         )
         self._owns_wiki_client = wiki_http_client is None
         self._wiki_client = wiki_http_client or httpx.Client(
-            timeout=self.settings.request_timeout_sec,
+            timeout=min(5, self.settings.request_timeout_sec),
             follow_redirects=True,
             headers={
                 "User-Agent": "CineTrackerV3/1.0 (https://cinetracker.local; boxoffice@cinetracker.local)",
@@ -170,7 +171,7 @@ class TMDBClient:
         )
         self._owns_yt_client = youtube_http_client is None
         self._youtube_client = youtube_http_client or httpx.Client(
-            timeout=min(15, self.settings.request_timeout_sec),
+            timeout=min(5, self.settings.request_timeout_sec),
             follow_redirects=True,
             headers={
                 "User-Agent": (
@@ -621,6 +622,7 @@ class TMDBClient:
         *,
         release_year: int | None = None,
         language: str | None = None,
+        deadline_mono: float | None = None,
     ) -> tuple[str | None, str | None, bool, bool]:
         """Tier-3 MediaWiki/Wikipedia public API fallback returning (poster_url, backdrop_url, cache_hit, api_called)."""
         variants = build_fuzzy_title_variants(title)
@@ -645,7 +647,10 @@ class TMDBClient:
         best_score = 0.0
         api_called = False
 
-        for q in queries:
+        max_queries = queries[:2] if deadline_mono is not None else queries
+        for q in max_queries:
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                break
             try:
                 api_called = True
                 resp = self._wiki_client.get(
@@ -705,6 +710,8 @@ class TMDBClient:
     def enrich_records(
         self,
         records: list[MovieBoxOfficeRecord],
+        *,
+        deadline_mono: float | None = None,
     ) -> tuple[list[MovieBoxOfficeRecord], dict[str, int]]:
         """Enrich MovieBoxOfficeRecord items via 3-tier fallback: TMDB -> Sacnilk -> Wikipedia."""
         stats = {
@@ -719,6 +726,16 @@ class TMDBClient:
             "trailers_youtube": 0,
         }
 
+        def _budget_left() -> float | None:
+            if deadline_mono is None:
+                return None
+            return max(0.0, deadline_mono - time.monotonic())
+
+        uncached_wiki_calls = 0
+        uncached_yt_calls = 0
+        max_uncached_wiki = 3 if deadline_mono is not None else len(records)
+        max_uncached_yt = 2 if deadline_mono is not None else len(records)
+
         for record in records:
             release_year: int | None = None
             if record.release_date and len(record.release_date) >= 4:
@@ -727,14 +744,24 @@ class TMDBClient:
                 except ValueError:
                     release_year = None
 
-            # Tier 1: TMDB API v3
+            budget = _budget_left()
+            cache_only_mode = budget is not None and budget <= 2.0
+
+            # Tier 1: TMDB API v3 (cache hit always free; live API skipped only when budget nearly exhausted)
             tmdb_matched = False
             try:
-                meta, cache_hit, api_called = self.lookup(
-                    record.title,
-                    release_year=release_year,
-                    language=record.language,
+                cached_meta = self._cache.get(
+                    self._build_cache_key(record.title, release_year, record.language)
                 )
+                if not cache_only_mode or (cached_meta and self._is_cache_entry_fresh(cached_meta)):
+                    meta, cache_hit, api_called = self.lookup(
+                        record.title,
+                        release_year=release_year,
+                        language=record.language,
+                    )
+                else:
+                    meta, cache_hit, api_called = None, False, False
+
                 if cache_hit:
                     stats["tmdb_cache_hits"] += 1
                 if api_called:
@@ -766,15 +793,18 @@ class TMDBClient:
                 stats["sacnilk_poster_used"] += 1
 
             # Tier 3: Wikipedia MediaWiki free API fallback when cover art is still absent
-            if not record.poster_url:
+            if not record.poster_url and (not cache_only_mode and uncached_wiki_calls < max_uncached_wiki):
                 try:
-                    wiki_poster, wiki_backdrop, w_hit, _ = self.lookup_wikipedia(
+                    wiki_poster, wiki_backdrop, w_hit, w_called = self.lookup_wikipedia(
                         record.title,
                         release_year=release_year,
                         language=record.language,
+                        deadline_mono=deadline_mono,
                     )
                     if w_hit:
                         stats["wikipedia_cache_hits"] += 1
+                    if w_called:
+                        uncached_wiki_calls += 1
                     if wiki_poster:
                         record.poster_url = wiki_poster
                         record.backdrop_url = record.backdrop_url or wiki_backdrop or wiki_poster
@@ -782,14 +812,19 @@ class TMDBClient:
                 except Exception as exc:
                     logger.warning("Wikipedia fallback failed for '%s': %s", record.title, exc)
 
-            # YouTube Trailer fallback when TMDB has no trailer key
-            if not record.trailer_youtube_id:
+            # YouTube Trailer fallback (use cache freely; cap uncached live scrapes cleanly)
+            yt_budget = _budget_left()
+            if not record.trailer_youtube_id and (
+                (yt_budget is None or yt_budget > 4.0) and uncached_yt_calls < max_uncached_yt
+            ):
                 try:
-                    yt_id, _, _ = self.lookup_youtube_trailer(
+                    yt_id, _, yt_called = self.lookup_youtube_trailer(
                         record.title,
                         release_year=release_year,
                         language=record.language,
                     )
+                    if yt_called:
+                        uncached_yt_calls += 1
                     if yt_id:
                         record.trailer_youtube_id = yt_id
                         stats["trailers_youtube"] += 1

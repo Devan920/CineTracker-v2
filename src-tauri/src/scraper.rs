@@ -17,9 +17,10 @@ use url::Url;
 use crate::error::{AppError, AppResult};
 use crate::models::{DailyCollectionEntry, MovieRecord};
 use crate::normalizer::{
-    canonical_slug, collapse_ws, humanize_movie_slug, normalize_verdict, now_utc_and_ist,
-    parse_date_flexible, parse_inr_to_crores, parse_int, parse_occupancy, parse_percentage,
-    round_to, sanitize_source_name, title_case,
+    build_youtube_watch_url, canonical_slug, collapse_ws, extract_youtube_video_id,
+    humanize_movie_slug, normalize_verdict, now_utc_and_ist, parse_date_flexible,
+    parse_inr_to_crores, parse_int, parse_occupancy, parse_percentage, round_to,
+    sanitize_source_name, title_case,
 };
 use crate::tls::build_http_client;
 
@@ -67,6 +68,12 @@ static SEL_META: LazyLock<Selector> = LazyLock::new(|| Selector::parse("meta").u
 static SEL_IMG_MOVIE: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("img[src*='/image/movie/'], img[data-src*='/image/movie/'], img.max-w-xs, img")
         .unwrap()
+});
+static SEL_YOUTUBE_EMBED: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(
+        "iframe[src*='youtube'], iframe[data-src*='youtube'], a[href*='youtube.com/watch'], a[href*='youtu.be/'], a[href*='youtube.com/embed/']",
+    )
+    .unwrap()
 });
 static SEL_TITLE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
 
@@ -184,6 +191,8 @@ struct ParsedMovieDetail {
     daily_breakdown: Vec<DailyCollectionEntry>,
     cast_summary: Option<String>,
     poster_url: Option<String>,
+    trailer_youtube_id: Option<String>,
+    trailer_url: Option<String>,
     quicknews_url: Option<String>,
     detail_url: String,
 }
@@ -720,6 +729,8 @@ fn detail_from_listing(item: &ListingCandidate) -> ParsedMovieDetail {
         daily_breakdown: Vec::new(),
         cast_summary: None,
         poster_url: None,
+        trailer_youtube_id: None,
+        trailer_url: None,
         quicknews_url: item.quicknews_url.clone(),
         detail_url: item.detail_url.clone(),
     }
@@ -778,7 +789,8 @@ fn detail_to_record(
         tmdb_id: None,
         poster_url: d.poster_url,
         backdrop_url: None,
-        trailer_youtube_id: None,
+        trailer_youtube_id: d.trailer_youtube_id,
+        trailer_url: d.trailer_url,
         director: None,
         synopsis: None,
         cast_summary: d.cast_summary,
@@ -1501,6 +1513,23 @@ fn extract_poster_url(doc: &Html, base_url: &str) -> Option<String> {
     None
 }
 
+fn extract_trailer_from_html(doc: &Html) -> (Option<String>, Option<String>) {
+    for el in doc.select(&SEL_YOUTUBE_EMBED) {
+        let val = el.value();
+        let candidate = val
+            .attr("src")
+            .or_else(|| val.attr("data-src"))
+            .or_else(|| val.attr("href"));
+        if let Some(raw) = candidate {
+            if let Some(video_id) = extract_youtube_video_id(raw) {
+                let watch_url = build_youtube_watch_url(&video_id);
+                return (Some(video_id), Some(watch_url));
+            }
+        }
+    }
+    (None, None)
+}
+
 fn parse_movie_detail_html(html: &str, listing: &ListingCandidate) -> ParsedMovieDetail {
     let doc = Html::parse_document(html);
 
@@ -1718,6 +1747,7 @@ fn parse_movie_detail_html(html: &str, listing: &ListingCandidate) -> ParsedMovi
     };
 
     let poster_url = extract_poster_url(&doc, &listing.detail_url);
+    let (trailer_youtube_id, trailer_url) = extract_trailer_from_html(&doc);
 
     ParsedMovieDetail {
         title,
@@ -1736,6 +1766,8 @@ fn parse_movie_detail_html(html: &str, listing: &ListingCandidate) -> ParsedMovi
         daily_breakdown,
         cast_summary,
         poster_url,
+        trailer_youtube_id,
+        trailer_url,
         quicknews_url,
         detail_url: listing.detail_url.clone(),
     }
@@ -1965,6 +1997,8 @@ mod tests {
             }],
             cast_summary: None,
             poster_url: None,
+            trailer_youtube_id: None,
+            trailer_url: None,
             quicknews_url: None,
             detail_url: format!("{SACNILK_BASE_URL}/movie/Test_Film"),
         };
@@ -2017,5 +2051,19 @@ mod tests {
         let qn = parse_quicknews_html("not valid html at all", None, None);
         assert!(qn.daily_breakdown.is_empty());
         assert_eq!(qn.max_day_seen, 0);
+    }
+
+    #[test]
+    fn extracts_official_youtube_trailer_when_present() {
+        let html = r#"<html><body>
+            <iframe src="https://www.youtube.com/embed/AbCdEfGhI12?rel=0"></iframe>
+        </body></html>"#;
+        let doc = Html::parse_document(html);
+        let (yt_id, url) = extract_trailer_from_html(&doc);
+        assert_eq!(yt_id.as_deref(), Some("AbCdEfGhI12"));
+        assert_eq!(
+            url.as_deref(),
+            Some("https://www.youtube.com/watch?v=AbCdEfGhI12")
+        );
     }
 }

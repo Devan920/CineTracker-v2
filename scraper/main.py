@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -164,7 +168,31 @@ def _render_rich_summary(
     console.print(Panel(summary_lines, title="Pipeline Telemetry", border_style="bright_blue"))
 
 
-def run_pipeline(args: argparse.Namespace, *, settings: Settings | None = None) -> int:
+def _emit_progress(
+    progress_cb: Callable[[str], None] | None,
+    message: str,
+) -> None:
+    if progress_cb is not None:
+        try:
+            progress_cb(message)
+        except Exception:
+            pass
+
+
+_SOURCE_PROGRESS_LABEL = {
+    "sacnilk": "Fetching primary BO feed...",
+    "koimoi": "Fetching trade syndicate feed...",
+    "x": "Fetching social pulse feed...",
+}
+
+
+def run_pipeline(
+    args: argparse.Namespace,
+    *,
+    settings: Settings | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    timeout_sec: float | None = None,
+) -> int:
     """Execute scrape -> reconcile -> enrich -> sync pipeline and return process exit code."""
     settings = settings or get_settings()
     settings.ensure_runtime_directories()
@@ -174,6 +202,10 @@ def run_pipeline(args: argparse.Namespace, *, settings: Settings | None = None) 
     )
     logger = get_logger("main")
 
+    effective_timeout = float(timeout_sec if timeout_sec is not None else settings.scrape_timeout_sec)
+    pipeline_start_mono = time.monotonic()
+    pipeline_deadline_mono = pipeline_start_mono + effective_timeout
+
     normalized_lang = _normalize_language_arg(args.lang)
     report = RunReport(
         cli_args={
@@ -182,6 +214,7 @@ def run_pipeline(args: argparse.Namespace, *, settings: Settings | None = None) 
             "lang": normalized_lang,
             "limit": args.limit,
             "no_tmdb": args.no_tmdb,
+            "timeout_sec": effective_timeout,
         }
     )
     reconciled: list[MovieBoxOfficeRecord] = []
@@ -206,51 +239,69 @@ def run_pipeline(args: argparse.Namespace, *, settings: Settings | None = None) 
             weights[s_name] = s_cfg.priority_weight
         weights["x"] = sources_cfg.x_trackers.priority_weight
 
+        # Budget allocation so primary/secondary feeds leave >=12s under 45s cap for TMDB + Supabase
+        source_budget_ratios = {
+            "sacnilk": 0.40 if len(selected_sources) > 1 else 0.72,
+            "koimoi": 0.15 if len(selected_sources) > 1 else 0.72,
+            "x": 0.10 if len(selected_sources) > 1 else 0.72,
+        }
+
+        async def _scrape_single_source(src_name: str) -> tuple[list[RawScrapedMovie], dict[str, int], list[dict[str, Any]]]:
+            src_budget = max(4.0, effective_timeout * source_budget_ratios.get(src_name, 0.30))
+            # Always leave >= 11s at the tail of the overall pipeline for reconcile + TMDB + Supabase upsert
+            max_allowed = max(3.0, pipeline_deadline_mono - time.monotonic() - 11.0)
+            src_timeout = min(src_budget, max_allowed)
+            src_deadline = time.monotonic() + src_timeout
+
+            def _worker() -> tuple[list[RawScrapedMovie], dict[str, int], list[dict[str, Any]]]:
+                if src_name == "x":
+                    with XTrackerScraper(settings=settings, x_config=sources_cfg.x_trackers) as scraper:
+                        scraper.set_deadline(src_deadline)
+                        return scraper.scrape(language=normalized_lang, limit=args.limit)
+                src_cfg = sources_cfg.sources[src_name]
+                scraper_cls = scraper_registry[src_name]
+                with scraper_cls(settings=settings, source_config=src_cfg) as scraper:
+                    scraper.set_deadline(src_deadline)
+                    return scraper.scrape(language=normalized_lang, limit=args.limit)
+
+            loop = asyncio.get_running_loop()
+            pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                fut = loop.run_in_executor(pool, _worker)
+                return await asyncio.wait_for(fut, timeout=src_timeout + 1.5)
+            finally:
+                # Never block waiting for stalled socket threads when asyncio.wait_for triggers
+                pool.shutdown(wait=False, cancel_futures=True)
+
         raw_records: list[RawScrapedMovie] = []
         for src_name in selected_sources:
             if src_name == "x":
                 if not sources_cfg.x_trackers.enabled:
                     logger.info("Skipping disabled source 'x'.")
                     continue
-                try:
-                    with XTrackerScraper(
-                        settings=settings,
-                        x_config=sources_cfg.x_trackers,
-                    ) as scraper:
-                        recs, metrics, err_events = scraper.scrape(
-                            language=normalized_lang,
-                            limit=args.limit,
-                        )
-                        raw_records.extend(recs)
-                        report.sources[src_name] = metrics
-                        for ev in err_events:
-                            report.add_error(**ev)
-                except Exception as exc:
-                    logger.exception("Scraper 'x' aborted unexpectedly: %s", exc)
-                    report.add_error(
-                        stage="scraper_execution",
-                        source="x",
-                        exception_type=type(exc).__name__,
-                        message=str(exc),
-                    )
-                continue
+            else:
+                src_cfg = sources_cfg.sources.get(src_name)
+                if not src_cfg or not src_cfg.enabled:
+                    logger.info("Skipping disabled or unconfigured source '%s'.", src_name)
+                    continue
 
-            src_cfg = sources_cfg.sources.get(src_name)
-            if not src_cfg or not src_cfg.enabled:
-                logger.info("Skipping disabled or unconfigured source '%s'.", src_name)
-                continue
-
-            scraper_cls = scraper_registry[src_name]
+            _emit_progress(progress_cb, _SOURCE_PROGRESS_LABEL.get(src_name, f"Fetching {src_name}..."))
             try:
-                with scraper_cls(settings=settings, source_config=src_cfg) as scraper:
-                    recs, metrics, err_events = scraper.scrape(
-                        language=normalized_lang,
-                        limit=args.limit,
-                    )
-                    raw_records.extend(recs)
-                    report.sources[src_name] = metrics
-                    for ev in err_events:
-                        report.add_error(**ev)
+                recs, metrics, err_events = asyncio.run(_scrape_single_source(src_name))
+                raw_records.extend(recs)
+                report.sources[src_name] = metrics
+                for ev in err_events:
+                    report.add_error(**ev)
+            except asyncio.TimeoutError:
+                msg = f"Source '{src_name}' timed out after asyncio.wait_for guard; continuing pipeline."
+                logger.warning(msg)
+                _emit_progress(progress_cb, msg)
+                report.add_error(
+                    stage="scraper_timeout",
+                    source=src_name,
+                    exception_type="TimeoutError",
+                    message=msg,
+                )
             except Exception as exc:
                 logger.exception("Scraper '%s' aborted unexpectedly: %s", src_name, exc)
                 report.add_error(
@@ -260,13 +311,22 @@ def run_pipeline(args: argparse.Namespace, *, settings: Settings | None = None) 
                     message=str(exc),
                 )
 
+        _emit_progress(progress_cb, f"Reconciling {len(raw_records)} scraped records...")
         aggregator = TrackerAggregator(settings=settings, source_weights=weights)
         reconciled, recon_summary = aggregator.reconcile(raw_records)
         report.reconciliation = recon_summary
 
         if not args.no_tmdb and reconciled:
+            _emit_progress(progress_cb, f"Enriching {len(reconciled)} movies (TMDB & posters)...")
+            enrich_deadline = min(
+                time.monotonic() + 8.0,
+                max(time.monotonic() + 2.0, pipeline_deadline_mono - 5.0),
+            )
             with TMDBClient(settings=settings) as tmdb:
-                reconciled, tmdb_stats = tmdb.enrich_records(reconciled)
+                reconciled, tmdb_stats = tmdb.enrich_records(
+                    reconciled,
+                    deadline_mono=enrich_deadline,
+                )
                 report.enrichment = tmdb_stats
 
         if args.json_out:
@@ -280,8 +340,10 @@ def run_pipeline(args: argparse.Namespace, *, settings: Settings | None = None) 
 
         if args.dry_run:
             report.database["skipped_dry_run"] = len(reconciled)
+            _emit_progress(progress_cb, f"Dry-run completed ({len(reconciled)} movies).")
             logger.info("Dry-run active: skipping Supabase write (%d records).", len(reconciled))
         else:
+            _emit_progress(progress_cb, f"Upserting {len(reconciled)} movies to Supabase...")
             sync_engine = SupabaseSync(settings=settings)
             sync_stats = sync_engine.sync_records(reconciled)
             report.database["upserted"] = sync_stats.upserted
@@ -315,8 +377,32 @@ def run_pipeline(args: argparse.Namespace, *, settings: Settings | None = None) 
         write_run_report(report, settings.report_file_path)
         logger.info("Saved run report to %s", settings.report_file_path)
 
+    _emit_progress(
+        progress_cb,
+        f"Scrape {report.status} in {report.duration_sec:.1f}s ({report.database.get('upserted', 0)} synced)",
+    )
     _render_rich_summary(reconciled, report=report, dry_run=args.dry_run)
     return 1 if report.status == "failed" else 0
+
+
+async def run_pipeline_async(
+    args: argparse.Namespace,
+    *,
+    settings: Settings | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    timeout_sec: float = 45.0,
+) -> int:
+    """Async entrypoint wrapping the full pipeline under a strict asyncio.wait_for timeout."""
+    return await asyncio.wait_for(
+        asyncio.to_thread(
+            run_pipeline,
+            args,
+            settings=settings,
+            progress_cb=progress_cb,
+            timeout_sec=timeout_sec,
+        ),
+        timeout=timeout_sec,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

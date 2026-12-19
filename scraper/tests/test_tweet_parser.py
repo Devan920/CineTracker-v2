@@ -309,11 +309,39 @@ def test_x_scraper_parses_syndication_rss_and_graphql_with_48h_filter() -> None:
     assert gq_tweets[0]["handle"] == "ManobalaV"
 
 
-def test_x_scraper_tier1_falls_back_to_tier2_and_integrates_with_aggregator(
+def test_x_scraper_skips_playwright_by_default_and_uses_tier2_only_when_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Default: USE_PLAYWRIGHT=false never invokes Chromium even on Tier-1 429
+    safe_scraper = XTrackerScraper(
+        settings=Settings(
+            min_delay_sec=0.0,
+            max_delay_sec=0.0,
+            x_nitter_instances_raw="",
+            use_playwright=False,
+        ),
+        known_titles=["Aadu 3"],
+    )
+    monkeypatch.setattr(safe_scraper, "_safe_curl_get", lambda _url: (429, "Rate limit exceeded"))
+    safe_tier2_calls: list[str] = []
+    monkeypatch.setattr(
+        safe_scraper,
+        "_fetch_tier2_playwright_graphql",
+        lambda h: safe_tier2_calls.append(h) or [],
+    )
+    recs_safe, _, errs_safe = safe_scraper.scrape(language="Malayalam")
+    assert errs_safe == []
+    assert recs_safe == []
+    assert safe_tier2_calls == []
+
+    # Opt-in: USE_PLAYWRIGHT=true falls back to Tier-2 GraphQL cleanly
     scraper = XTrackerScraper(
-        settings=Settings(min_delay_sec=0.0, max_delay_sec=0.0, x_nitter_instances_raw=""),
+        settings=Settings(
+            min_delay_sec=0.0,
+            max_delay_sec=0.0,
+            x_nitter_instances_raw="",
+            use_playwright=True,
+        ),
         known_titles=["Aadu 3"],
     )
     recent_ts = _recent_twitter_ts(1)

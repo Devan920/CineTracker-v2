@@ -219,6 +219,8 @@ mod app_runtime {
                 commands::check_for_update,
                 commands::download_and_install_update,
                 commands::update_settings,
+                commands::resolve_movie_trailer,
+                commands::open_external_url,
             ])
             .run(tauri::generate_context!())
             .expect("error while running CineTracker");

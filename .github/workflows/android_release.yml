@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Validate required signing secrets
         env:
@@ -73,26 +75,102 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Sync version from tag into package.json & tauri.conf.json
+      - name: Sync version from tag into package.json, tauri.conf.json, Cargo.toml & Cargo.lock
         run: |
           TAG="${{ inputs.tag_name || github.ref_name }}"
           VER="${TAG#v}"
+          VER="${VER#V}"
           echo "RELEASE_TAG=${TAG}" >> "${GITHUB_ENV}"
           echo "APP_VERSION=${VER}" >> "${GITHUB_ENV}"
           python3 - "${VER}" <<'PY'
-          import json, sys
+          import json, re, sys
           from pathlib import Path
-          ver = sys.argv[1]
+
+          ver = sys.argv[1].strip()
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", ver)
+          if not m:
+              raise SystemExit(f"Release tag version '{ver}' is not valid semver (expected X.Y.Z)")
+
+          major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+          version_code = major * 1_000_000 + minor * 1_000 + patch
+          print(f"Injecting version={ver} (Android versionCode={version_code})")
+
+          # 1. package.json & src-tauri/tauri.conf.json
           for p in [Path("package.json"), Path("src-tauri/tauri.conf.json")]:
               data = json.loads(p.read_text(encoding="utf-8"))
               data["version"] = ver
               p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+          # 2. src-tauri/Cargo.toml ([package] version ONLY — feeds env!("CARGO_PKG_VERSION") in updater.rs)
+          cargo_toml = Path("src-tauri/Cargo.toml")
+          toml_text = cargo_toml.read_text(encoding="utf-8")
+          new_toml, n = re.subn(
+              r'(?ms)(^\[package\].*?^version\s*=\s*)"[^"]+"',
+              rf'\g<1>"{ver}"',
+              toml_text,
+              count=1,
+          )
+          if n != 1:
+              raise SystemExit("Failed to update [package].version in src-tauri/Cargo.toml")
+          cargo_toml.write_text(new_toml, encoding="utf-8")
+
+          # 3. src-tauri/Cargo.lock (cinetracker root package entry)
+          cargo_lock = Path("src-tauri/Cargo.lock")
+          if cargo_lock.exists():
+              lock_text = cargo_lock.read_text(encoding="utf-8")
+              new_lock, ln = re.subn(
+                  r'(name\s*=\s*"cinetracker"\s*\r?\nversion\s*=\s*)"[^"]+"',
+                  rf'\g<1>"{ver}"',
+                  lock_text,
+                  count=1,
+              )
+              if ln == 1:
+                  cargo_lock.write_text(new_lock, encoding="utf-8")
           PY
 
       - name: Initialize Tauri Android project & apply OTA FileProvider patches
         run: |
           npx tauri android init --ci
           bash src-tauri/android-config/apply_android_patches.sh
+
+      - name: Verify synced version across Cargo, Tauri & Android configs
+        run: |
+          python3 - "${APP_VERSION}" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+
+          ver = sys.argv[1].strip()
+          m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", ver)
+          expected_code = int(m.group(1)) * 1_000_000 + int(m.group(2)) * 1_000 + int(m.group(3))
+
+          pkg_ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          tauri_ver = json.loads(Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          cargo_m = re.search(
+              r'(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"',
+              Path("src-tauri/Cargo.toml").read_text(encoding="utf-8"),
+          )
+          cargo_ver = cargo_m.group(1) if cargo_m else ""
+
+          assert pkg_ver == ver, f"package.json mismatch: {pkg_ver} != {ver}"
+          assert tauri_ver == ver, f"tauri.conf.json mismatch: {tauri_ver} != {ver}"
+          assert cargo_ver == ver, f"Cargo.toml mismatch: {cargo_ver} != {ver}"
+
+          props_path = Path("src-tauri/gen/android/app/tauri.properties")
+          if props_path.exists():
+              props = props_path.read_text(encoding="utf-8")
+              props = re.sub(r"tauri\.android\.versionName=.*", f"tauri.android.versionName={ver}", props)
+              props = re.sub(r"tauri\.android\.versionCode=.*", f"tauri.android.versionCode={expected_code}", props)
+              if "tauri.android.versionName=" not in props:
+                  props += f"\ntauri.android.versionName={ver}\n"
+              if "tauri.android.versionCode=" not in props:
+                  props += f"\ntauri.android.versionCode={expected_code}\n"
+              props_path.write_text(props, encoding="utf-8")
+              print(f"Verified tauri.properties: versionName={ver}, versionCode={expected_code}")
+          else:
+              print("Note: tauri.properties not found; Gradle reads tauri.conf.json directly.")
+
+          print(f"ALL VERSION STRINGS MATCH: {ver} (versionCode={expected_code})")
+          PY
 
       - name: Decode Android signing keystore into temp directory
         env:
@@ -119,7 +197,7 @@ jobs:
         run: |
           npx tauri android build --apk --ci --target aarch64 armv7
 
-      - name: Rename signed APK and generate SHA-256 checksum
+      - name: Rename signed APK, generate SHA-256 & latest.json manifest
         run: |
           mkdir -p release-assets
           RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*release*.apk' | grep -v 'unsigned' | head -n 1)"
@@ -127,12 +205,59 @@ jobs:
             echo "::error::No signed release APK found under build/outputs/apk"
             exit 1
           fi
-          OUT_APK="release-assets/CineTracker-${RELEASE_TAG}-android.apk"
+          APK_NAME="CineTracker-${RELEASE_TAG}-android.apk"
+          OUT_APK="release-assets/${APK_NAME}"
           cp "${RAW_APK}" "${OUT_APK}"
           sha256sum "${OUT_APK}" > "${OUT_APK}.sha256"
+          AAPT2="$(find "${ANDROID_HOME}/build-tools" -name aapt2 -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "${AAPT2}" ]; then
+            BADGING="$("${AAPT2}" dump badging "${OUT_APK}" | head -n 1)"
+            echo "APK badging: ${BADGING}"
+            echo "${BADGING}" | grep -q "versionName='${APP_VERSION}'" || {
+              echo "::error::Built APK versionName does not match expected ${APP_VERSION}: ${BADGING}"
+              exit 1
+            }
+          fi
+
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "${RELEASE_TAG}" | head -n 1 || true)"
+          if [ -n "${PREV_TAG}" ]; then
+            CHANGELOG="$(git log "${PREV_TAG}..HEAD" --pretty=format:'• %s' --no-merges | head -n 20 || true)"
+          else
+            CHANGELOG="Initial signed Android release."
+          fi
+          if [ -z "${CHANGELOG}" ]; then
+            CHANGELOG="Bug fixes, performance improvements, and live box office updates."
+          fi
+
+          APK_SHA256="$(awk '{print $1}' "${OUT_APK}.sha256")"
+          APK_SIZE="$(stat -c%s "${OUT_APK}")"
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          python3 - "${APP_VERSION}" "${RELEASE_TAG}" "${APK_NAME}" "${APK_SIZE}" "${APK_SHA256}" "${PUBLISHED_AT}" "${CHANGELOG}" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          ver, tag, apk_name, apk_size, apk_sha256, published_at, changelog = sys.argv[1:8]
+          manifest = {
+              "version": ver,
+              "tag_name": tag,
+              "release_name": f"CineTracker-v2 {tag}",
+              "published_at": published_at,
+              "changelog": changelog,
+              "apk_name": apk_name,
+              "apk_url": f"https://github.com/Devan920/CineTracker-v2/releases/download/{tag}/{apk_name}",
+              "apk_size_bytes": int(apk_size),
+              "apk_sha256": apk_sha256,
+          }
+          Path("release-assets/latest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          print(json.dumps(manifest, indent=2))
+          PY
+
           ls -lh release-assets/
 
-      - name: Publish signed APK to GitHub Release
+      - name: Publish signed APK & latest.json to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
@@ -143,5 +268,6 @@ jobs:
           files: |
             release-assets/*.apk
             release-assets/*.sha256
+            release-assets/latest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

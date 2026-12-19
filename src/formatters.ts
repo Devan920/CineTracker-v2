@@ -1,14 +1,20 @@
-import type { DailyCollectionEntry, MovieRecord } from "./types";
+import type { DailyCollectionEntry, MovieRecord, TrailerInfo } from "./types";
 
-export const LANGUAGE_CHIPS = [
+export const PRIMARY_LANGUAGE_CHIPS = [
   { id: "All", label: "All" },
   { id: "Malayalam", label: "Malayalam" },
   { id: "Tamil", label: "Tamil" },
   { id: "Pan-India", label: "Pan-India" },
+] as const;
+
+export const EXTRA_LANGUAGE_CHIPS = [
   { id: "Hindi", label: "Hindi" },
   { id: "Telugu", label: "Telugu" },
   { id: "Kannada", label: "Kannada" },
+  { id: "English", label: "English" },
 ] as const;
+
+export const LANGUAGE_CHIPS = [...PRIMARY_LANGUAGE_CHIPS, ...EXTRA_LANGUAGE_CHIPS] as const;
 
 export const TRACKED_LANGUAGES = [
   "Pan-India",
@@ -58,28 +64,31 @@ export function fullLanguageLabel(lang: string | null | undefined): string {
     case "pan india":
       return "Pan-India";
     case "english":
+    case "en":
       return "English";
     default:
       return cleaned;
   }
 }
 
-export function getLanguageBadgeClass(lang: string | null | undefined): string {
+export function compactLanguageTag(lang: string | null | undefined): string {
   switch (fullLanguageLabel(lang).toLowerCase()) {
     case "malayalam":
-      return "border-teal-500/35 bg-teal-500/12 text-teal-200";
+      return "ML";
     case "tamil":
-      return "border-orange-500/35 bg-orange-500/12 text-orange-200";
-    case "pan-india":
-      return "border-violet-500/35 bg-violet-500/12 text-violet-200";
+      return "TA";
     case "hindi":
-      return "border-sky-500/35 bg-sky-500/12 text-sky-200";
+      return "HI";
     case "telugu":
-      return "border-fuchsia-500/35 bg-fuchsia-500/12 text-fuchsia-200";
+      return "TE";
     case "kannada":
-      return "border-lime-500/35 bg-lime-500/12 text-lime-200";
+      return "KN";
+    case "english":
+      return "EN";
+    case "pan-india":
+      return "Pan-India";
     default:
-      return "border-white/15 bg-white/[0.06] text-zinc-200";
+      return fullLanguageLabel(lang);
   }
 }
 
@@ -120,6 +129,14 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return `${diffHr}h ago`;
   return `${Math.floor(diffHr / 24)}d ago`;
+}
+
+export function formatUpdatedPill(iso: string | null | undefined, refreshing: boolean): string {
+  if (refreshing) return "Updating…";
+  if (!iso) return "Awaiting sync";
+  const rel = formatRelativeTime(iso);
+  if (rel === "Unknown" || rel === "Never") return "Awaiting sync";
+  return `Updated ${rel}`;
 }
 
 export function dedupeAndSortBreakdown(
@@ -205,69 +222,71 @@ export function getVerdictBadge(verdict: string | null | undefined): {
   const raw = (verdict ?? "").trim();
   const norm = raw.toLowerCase();
 
+  // Blockbuster / Super Hit -> Emerald (#10B981) subtle tinted pill
   if (norm.includes("all time blockbuster") || norm.includes("all-time blockbuster")) {
     return {
       label: raw || "All Time Blockbuster",
-      className: "border border-amber-400/55 bg-amber-500/20 text-amber-200",
+      className: "border border-[#10B981]/35 bg-[#10B981]/[0.14] text-emerald-300",
     };
   }
   if (norm.includes("blockbuster")) {
     return {
       label: raw || "Blockbuster",
-      className: "border border-amber-500/45 bg-amber-500/15 text-amber-300",
+      className: "border border-[#10B981]/30 bg-[#10B981]/[0.12] text-emerald-300",
     };
   }
   if (norm.includes("super hit") || norm.includes("super-hit")) {
     return {
       label: raw || "Super Hit",
-      className: "border border-emerald-400/45 bg-emerald-500/20 text-emerald-200",
+      className: "border border-[#10B981]/30 bg-[#10B981]/[0.12] text-emerald-300",
     };
   }
+  // Hit / Semi-Hit / Plus / Average -> Amber (#F59E0B) subtle tinted pill
   if (norm.includes("semi-hit") || norm.includes("semi hit")) {
     return {
       label: raw || "Semi-Hit",
-      className: "border border-emerald-500/35 bg-emerald-500/12 text-emerald-300",
+      className: "border border-[#F59E0B]/30 bg-[#F59E0B]/[0.12] text-amber-300",
     };
   }
   if (norm.includes("hit")) {
     return {
       label: raw || "Hit",
-      className: "border border-emerald-500/35 bg-emerald-500/15 text-emerald-300",
+      className: "border border-[#F59E0B]/30 bg-[#F59E0B]/[0.12] text-amber-300",
     };
   }
   if (norm.includes("plus")) {
     return {
       label: raw || "Plus",
-      className: "border border-teal-500/35 bg-teal-500/15 text-teal-200",
+      className: "border border-[#F59E0B]/25 bg-[#F59E0B]/[0.10] text-amber-300",
     };
   }
   if (norm.includes("below average") || norm.includes("below-average")) {
     return {
       label: raw || "Below Average",
-      className: "border border-orange-500/35 bg-orange-500/15 text-orange-200",
+      className: "border border-rose-500/25 bg-rose-500/[0.11] text-rose-300",
     };
   }
   if (norm.includes("average")) {
     return {
       label: raw || "Average",
-      className: "border border-sky-500/35 bg-sky-500/15 text-sky-200",
+      className: "border border-[#F59E0B]/25 bg-[#F59E0B]/[0.10] text-amber-200",
     };
   }
   if (norm.includes("disaster")) {
     return {
       label: raw || "Disaster",
-      className: "border border-red-500/40 bg-red-500/20 text-red-200",
+      className: "border border-rose-500/35 bg-rose-500/[0.14] text-rose-300",
     };
   }
   if (norm.includes("flop")) {
     return {
       label: raw || "Flop",
-      className: "border border-rose-500/35 bg-rose-500/15 text-rose-200",
+      className: "border border-rose-500/30 bg-rose-500/[0.12] text-rose-300",
     };
   }
   return {
     label: raw || "In Theatres",
-    className: "border border-zinc-700/80 bg-zinc-800/80 text-zinc-200",
+    className: "border border-white/[0.10] bg-white/[0.06] text-zinc-300",
   };
 }
 
@@ -276,4 +295,58 @@ export function getInitials(title: string): string {
   if (!words.length) return "CT";
   if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
   return `${words[0][0]}${words[1][0]}`.toUpperCase();
+}
+
+const BARE_YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const YT_URL_ID_RE =
+  /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?.*?v=|embed\/|shorts\/|live\/))([A-Za-z0-9_-]{11})/i;
+
+export function extractYoutubeVideoId(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  if (BARE_YT_ID_RE.test(trimmed)) return trimmed;
+  const match = YT_URL_ID_RE.exec(trimmed);
+  return match ? match[1] : null;
+}
+
+export function buildTrailerSearchUrl(title: string, language: string | null | undefined): string {
+  const cleanTitle = title.trim().replace(/\s+/g, " ");
+  const lang = fullLanguageLabel(language).toLowerCase();
+  const suffix =
+    !lang || lang === "pan-india" || lang === "unknown"
+      ? "official trailer"
+      : `official ${lang} trailer`;
+  return `https://www.youtube.com/results?search_query=${encodeURIComponent(`${cleanTitle} ${suffix}`).replace(/%20/g, "+")}`;
+}
+
+export function resolveTrailer(movie: MovieRecord): TrailerInfo {
+  const youtubeId =
+    extractYoutubeVideoId(movie.trailer_youtube_id) ?? extractYoutubeVideoId(movie.trailer_url);
+  const searchUrl = buildTrailerSearchUrl(movie.title, movie.language);
+
+  if (youtubeId) {
+    return {
+      youtube_id: youtubeId,
+      watch_url: `https://www.youtube.com/watch?v=${youtubeId}`,
+      embed_url: `https://www.youtube-nocookie.com/embed/${youtubeId}?autoplay=1&rel=0&modestbranding=1&playsinline=1`,
+      thumbnail_url: `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`,
+      search_url: searchUrl,
+      is_direct: true,
+    };
+  }
+
+  const safeDirect =
+    movie.trailer_url &&
+    (movie.trailer_url.startsWith("https://") || movie.trailer_url.startsWith("http://"))
+      ? movie.trailer_url
+      : null;
+
+  return {
+    youtube_id: null,
+    watch_url: safeDirect,
+    embed_url: null,
+    thumbnail_url: null,
+    search_url: searchUrl,
+    is_direct: false,
+  };
 }

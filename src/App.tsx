@@ -1,9 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  ArrowUpDown,
-  Clock,
-  Download,
+  AlertCircle,
   Film,
   Home,
   RefreshCw,
@@ -15,15 +12,17 @@ import {
 import { BrandLogo } from "./components/BrandLogo";
 import { MovieCard } from "./components/MovieCard";
 import { MovieDetailSheet } from "./components/MovieDetailSheet";
-import { SettingsSheet } from "./components/SettingsSheet";
+import { SettingsView } from "./components/SettingsView";
 import { UpdateModal } from "./components/UpdateModal";
 import {
+  EXTRA_LANGUAGE_CHIPS,
   formatCrores,
-  formatRelativeTime,
+  formatUpdatedPill,
   fullLanguageLabel,
   getLatestDayEntry,
   getMovieOccupancy,
   LANGUAGE_CHIPS,
+  PRIMARY_LANGUAGE_CHIPS,
   SORT_OPTIONS,
   type SortOptionId,
 } from "./formatters";
@@ -31,8 +30,10 @@ import {
   checkForUpdate,
   downloadAndInstallUpdate,
   getBoxOfficeData,
+  getLastUpdated,
   isTauriRuntime,
   normalizeUiError,
+  openExternalUrl,
   subscribeAppEvents,
   syncNow,
   updateSettings,
@@ -40,11 +41,14 @@ import {
 import type {
   AppSettings,
   DashboardSnapshot,
+  LastUpdatedInfo,
   MovieRecord,
   UiError,
   UpdateInfo,
   UpdateProgressEvent,
 } from "./types";
+
+type ActiveTab = "home" | "search" | "settings";
 
 const DEFAULT_SNAPSHOT: DashboardSnapshot = {
   movies: [],
@@ -71,7 +75,9 @@ const DEFAULT_SNAPSHOT: DashboardSnapshot = {
 };
 
 export function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>("home");
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(DEFAULT_SNAPSHOT);
+  const [lastUpdatedInfo, setLastUpdatedInfo] = useState<LastUpdatedInfo | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorBanner, setErrorBanner] = useState<UiError | null>(null);
@@ -79,9 +85,7 @@ export function App() {
   const [selectedLang, setSelectedLang] = useState<string>("All");
   const [sortBy, setSortBy] = useState<SortOptionId>("worldwide");
   const [searchQuery, setSearchQuery] = useState("");
-  // Store movie_slug (not snapshot object) so an open detail sheet updates live on auto-refresh.
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // OTA APK update state
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -95,16 +99,39 @@ export function App() {
   const touchStartY = useRef<number | null>(null);
   const touchStartX = useRef<number | null>(null);
   const touchLockedVertical = useRef<boolean | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [pullDistance, setPullDistance] = useState(0);
   const [, setTick] = useState(0);
 
   const inTauri = isTauriRuntime();
-  const anyModalOpen = selectedSlug !== null || settingsOpen || updateModalOpen;
+  const anyModalOpen = selectedSlug !== null || updateModalOpen;
 
   useEffect(() => {
     const id = window.setInterval(() => setTick((n) => n + 1), 30_000);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    if (activeTab === "search") {
+      const t = window.setTimeout(() => searchInputRef.current?.focus(), 60);
+      return () => window.clearTimeout(t);
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab !== "settings" || !inTauri) return;
+    let cancelled = false;
+    getLastUpdated()
+      .then((info) => {
+        if (!cancelled) setLastUpdatedInfo(info);
+      })
+      .catch(() => {
+        // Fallback to snapshot values silently if IPC check fails.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, inTauri, snapshot.last_updated]);
 
   useEffect(() => {
     let active = true;
@@ -116,9 +143,13 @@ export function App() {
         return;
       }
       try {
-        const snap = await getBoxOfficeData();
+        const [snap, updatedInfo] = await Promise.all([
+          getBoxOfficeData(),
+          getLastUpdated().catch(() => null),
+        ]);
         if (!active) return;
         setSnapshot(snap);
+        if (updatedInfo) setLastUpdatedInfo(updatedInfo);
         setIsRefreshing(snap.is_syncing);
 
         unlisten = await subscribeAppEvents({
@@ -215,6 +246,14 @@ export function App() {
     }
   };
 
+  const handleDownloadViaBrowser = async (url: string) => {
+    try {
+      await openExternalUrl(url);
+    } catch (err) {
+      setUpdateError(normalizeUiError(err).message);
+    }
+  };
+
   const openUpdateModal = () => {
     setUpdateProgress(null);
     setUpdateError(null);
@@ -227,9 +266,15 @@ export function App() {
     setUpdateProgress(null);
   };
 
-  // Native-feeling pull-to-refresh: disabled inside modals and ignores horizontal chip swipes.
+  // Native-feeling pull-to-refresh on Home feed only; ignores modals & horizontal swipes.
   const onTouchStart = (e: React.TouchEvent) => {
-    if (anyModalOpen || isRefreshing || e.touches.length !== 1 || window.scrollY > 0) {
+    if (
+      activeTab !== "home" ||
+      anyModalOpen ||
+      isRefreshing ||
+      e.touches.length !== 1 ||
+      window.scrollY > 0
+    ) {
       touchStartY.current = null;
       touchStartX.current = null;
       touchLockedVertical.current = null;
@@ -242,6 +287,7 @@ export function App() {
 
   const onTouchMove = (e: React.TouchEvent) => {
     if (
+      activeTab !== "home" ||
       anyModalOpen ||
       isRefreshing ||
       touchStartY.current === null ||
@@ -258,14 +304,14 @@ export function App() {
     }
 
     if (touchLockedVertical.current && dy > 0 && window.scrollY <= 0) {
-      setPullDistance(Math.min(82, dy * 0.45));
+      setPullDistance(Math.min(78, dy * 0.44));
     } else if (pullDistance > 0) {
       setPullDistance(0);
     }
   };
 
   const onTouchEnd = () => {
-    if (pullDistance >= 58 && !isRefreshing && !anyModalOpen) {
+    if (pullDistance >= 56 && !isRefreshing && !anyModalOpen && activeTab === "home") {
       void handleRefresh();
     }
     touchStartY.current = null;
@@ -274,7 +320,7 @@ export function App() {
     setPullDistance(0);
   };
 
-  // Defensive deduplication by movie_slug before counting/filtering/sorting.
+  // Defensive dedup by movie_slug before counting/filtering/sorting.
   const uniqueMovies = useMemo<MovieRecord[]>(() => {
     const map = new Map<string, MovieRecord>();
     for (const m of snapshot.movies) {
@@ -296,12 +342,50 @@ export function App() {
     return counts;
   }, [uniqueMovies]);
 
+  const homeLanguageChips = useMemo(() => {
+    const extras = EXTRA_LANGUAGE_CHIPS.filter(
+      (c) => (languageCounts.get(c.id) ?? 0) > 0 || selectedLang === c.id
+    );
+    return [...PRIMARY_LANGUAGE_CHIPS, ...extras];
+  }, [languageCounts, selectedLang]);
+
   const selectedMovie = useMemo(
     () => (selectedSlug ? uniqueMovies.find((m) => m.movie_slug === selectedSlug) ?? null : null),
     [uniqueMovies, selectedSlug]
   );
 
-  const filteredMovies = useMemo(() => {
+  const sortMovies = (list: MovieRecord[], mode: SortOptionId) => {
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      if (mode === "india_net") return (b.india_net_cr ?? -1) - (a.india_net_cr ?? -1);
+      if (mode === "latest_day") {
+        const av = getLatestDayEntry(a)?.india_net_cr ?? -1;
+        const bv = getLatestDayEntry(b)?.india_net_cr ?? -1;
+        return bv - av;
+      }
+      if (mode === "occupancy") {
+        const ao = getMovieOccupancy(a, getLatestDayEntry(a)) ?? -1;
+        const bo = getMovieOccupancy(b, getLatestDayEntry(b)) ?? -1;
+        return bo - ao;
+      }
+      const aw = a.worldwide_gross_cr ?? a.india_gross_cr ?? a.india_net_cr ?? 0;
+      const bw = b.worldwide_gross_cr ?? b.india_gross_cr ?? b.india_net_cr ?? 0;
+      return bw - aw;
+    });
+    return sorted;
+  };
+
+  const homeMovies = useMemo(() => {
+    const list =
+      selectedLang === "All"
+        ? uniqueMovies
+        : uniqueMovies.filter(
+            (m) => fullLanguageLabel(m.language).toLowerCase() === selectedLang.toLowerCase()
+          );
+    return sortMovies(list, "worldwide");
+  }, [uniqueMovies, selectedLang]);
+
+  const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = uniqueMovies.filter((m) => {
       if (
@@ -310,168 +394,117 @@ export function App() {
       ) {
         return false;
       }
-      if (q) {
-        const haystack = `${m.title} ${fullLanguageLabel(m.language)} ${m.verdict ?? ""} ${m.cast_summary ?? ""}`.toLowerCase();
-        return haystack.includes(q);
-      }
-      return true;
+      if (!q) return true;
+      return `${m.title} ${fullLanguageLabel(m.language)} ${m.verdict ?? ""} ${m.cast_summary ?? ""}`
+        .toLowerCase()
+        .includes(q);
     });
-
-    const sorted = [...filtered];
-    sorted.sort((a, b) => {
-      if (sortBy === "india_net") {
-        return (b.india_net_cr ?? -1) - (a.india_net_cr ?? -1);
-      }
-      if (sortBy === "latest_day") {
-        const aVal = getLatestDayEntry(a)?.india_net_cr ?? -1;
-        const bVal = getLatestDayEntry(b)?.india_net_cr ?? -1;
-        return bVal - aVal;
-      }
-      if (sortBy === "occupancy") {
-        const aOcc = getMovieOccupancy(a, getLatestDayEntry(a)) ?? -1;
-        const bOcc = getMovieOccupancy(b, getLatestDayEntry(b)) ?? -1;
-        return bOcc - aOcc;
-      }
-      const aWw = a.worldwide_gross_cr ?? a.india_gross_cr ?? a.india_net_cr ?? 0;
-      const bWw = b.worldwide_gross_cr ?? b.india_gross_cr ?? b.india_net_cr ?? 0;
-      return bWw - aWw;
-    });
-    return sorted;
+    return sortMovies(filtered, sortBy);
   }, [uniqueMovies, selectedLang, searchQuery, sortBy]);
 
-  const totalWorldwide = useMemo(
+  const combinedHomeWorldwide = useMemo(
     () =>
-      filteredMovies.reduce((sum, m) => {
-        const val = m.worldwide_gross_cr ?? m.india_gross_cr ?? m.india_net_cr;
-        return sum + (Number.isFinite(val) && val > 0 ? val : 0);
+      homeMovies.reduce((sum, m) => {
+        const v = m.worldwide_gross_cr ?? m.india_gross_cr ?? m.india_net_cr;
+        return sum + (Number.isFinite(v) && v > 0 ? v : 0);
       }, 0),
-    [filteredMovies]
+    [homeMovies]
   );
 
-  const hasActiveFilters = selectedLang !== "All" || searchQuery.trim().length > 0;
-  const lastUpdatedText = snapshot.last_updated_ist
-    ? `${formatRelativeTime(snapshot.last_updated)} · ${snapshot.last_updated_ist}`
-    : snapshot.last_updated
-      ? formatRelativeTime(snapshot.last_updated)
-      : "Not synced yet";
+  const updatedPillText = formatUpdatedPill(snapshot.last_updated, isRefreshing);
+  const trackingScopeLabel =
+    selectedLang === "All" ? "Malayalam · Tamil · Pan-India" : `${selectedLang} releases`;
+  const dotColor = snapshot.is_offline_cache
+    ? "bg-[#F59E0B]"
+    : snapshot.config_status.supabase_read_configured || isRefreshing
+      ? "bg-[#10B981] animate-live-pulse"
+      : "bg-sky-400 animate-live-pulse";
 
-  const clearFilters = () => {
-    setSelectedLang("All");
-    setSearchQuery("");
+  const switchTab = (tab: ActiveTab) => {
+    setActiveTab(tab);
+    window.scrollTo({ top: 0, behavior: "auto" });
   };
+
+  const activeTabIndex = activeTab === "home" ? 0 : activeTab === "search" ? 1 : 2;
 
   return (
     <div
-      className="min-h-[100dvh] bg-[#090A0F] pb-24 text-zinc-100"
+      className="relative min-h-[100dvh] bg-[#09090B] pb-28 text-[#F4F4F5]"
       onTouchStart={onTouchStart}
       onTouchMove={onTouchMove}
       onTouchEnd={onTouchEnd}
       onTouchCancel={onTouchEnd}
     >
-      {/* Pull-to-refresh Indicator */}
-      {pullDistance > 6 && (
+      {/* Subtle Ambient Liquid-Glass Depth Layer (GPU-safe, zero scroll cost) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 -z-10 overflow-hidden"
+      >
+        <div className="absolute -top-24 -left-20 h-72 w-72 rounded-full bg-[#10B981]/[0.06] blur-[90px]" />
+        <div className="absolute -top-16 -right-24 h-72 w-72 rounded-full bg-sky-500/[0.05] blur-[90px]" />
+        <div className="absolute bottom-24 left-1/3 h-64 w-64 rounded-full bg-[#F59E0B]/[0.03] blur-[100px]" />
+      </div>
+
+      {/* Pull-to-Refresh Indicator */}
+      {activeTab === "home" && pullDistance > 6 && (
         <div
-          className="flex items-center justify-center overflow-hidden bg-[#090A0F] text-amber-300 transition-[height] duration-75"
+          className="flex items-center justify-center overflow-hidden text-[#A1A1AA] transition-[height] duration-75"
           style={{ height: `${pullDistance}px` }}
         >
           <RefreshCw
-            className={`h-4 w-4 ${pullDistance >= 58 ? "animate-spin text-emerald-400" : ""}`}
+            className={`h-4 w-4 ${
+              pullDistance >= 56 ? "animate-spin text-[#10B981]" : "text-zinc-400"
+            }`}
           />
-          <span className="ml-2 font-mono text-[10px] uppercase tracking-wider">
-            {pullDistance >= 58 ? "Release to refresh" : "Pull to refresh"}
+          <span className="ml-2 text-[11px] font-medium">
+            {pullDistance >= 56 ? "Release to refresh" : "Pull to refresh"}
           </span>
         </div>
       )}
 
-      {/* Sticky Minimalist Header */}
-      <header className="safe-top sticky top-0 z-30 border-b border-white/[0.07] bg-[#090A0F]/92 backdrop-blur-xl">
-        <div className="mx-auto max-w-2xl px-4 pb-3">
-          <div className="flex items-center justify-between gap-2">
+      {/* Sticky Frosted Glass Header */}
+      <header className="safe-top liquid-glass-bar sticky top-0 z-30 border-b border-white/[0.07]">
+        <div className="mx-auto flex max-w-2xl items-center justify-between gap-3 px-4 pb-3">
+          {activeTab === "home" ? (
             <BrandLogo />
+          ) : (
+            <h1 className="text-[20px] font-bold tracking-[-0.025em] text-[#F4F4F5]">
+              {activeTab === "search" ? "Search" : "Settings"}
+            </h1>
+          )}
 
-            <div className="flex items-center gap-2">
-              {updateInfo?.available && (
-                <button
-                  type="button"
-                  onClick={openUpdateModal}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 font-mono text-[10px] font-bold text-emerald-200"
-                >
-                  <Download className="h-3 w-3" />v{updateInfo.latest_version}
-                </button>
-              )}
-
-              <span
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] font-semibold ${
-                  snapshot.is_offline_cache
-                    ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
-                    : snapshot.config_status.supabase_read_configured
-                      ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-                      : "border-zinc-700 bg-zinc-800/80 text-zinc-300"
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    snapshot.is_offline_cache
-                      ? "bg-amber-400"
-                      : snapshot.config_status.supabase_read_configured
-                        ? "animate-soft-pulse bg-emerald-400"
-                        : "bg-zinc-400"
-                  }`}
-                />
-                {snapshot.is_offline_cache
-                  ? "Offline"
-                  : snapshot.config_status.supabase_read_configured
-                    ? "Live"
-                    : "Local"}
-              </span>
-            </div>
-          </div>
-
-          {/* Subtle Last Updated Timestamp */}
-          <div className="mt-2 flex items-center justify-between gap-2 text-[10px]">
-            <span className="flex min-w-0 items-center gap-1.5 font-mono text-zinc-400">
-              <Clock className="h-3 w-3 shrink-0 text-amber-400/90" />
-              <span className="truncate">
-                {isRefreshing ? "Refreshing live box office…" : `Last updated ${lastUpdatedText}`}
-              </span>
+          <div
+            className="inline-flex max-w-[54%] shrink-0 items-center gap-1.5 rounded-full border border-white/[0.09] bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-zinc-200 backdrop-blur-xl"
+            title={snapshot.last_updated_ist ?? undefined}
+          >
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
+            <span className="truncate tabular-nums">
+              {snapshot.is_offline_cache && !isRefreshing ? "Offline · " : ""}
+              {updatedPillText}
             </span>
           </div>
         </div>
 
-        {/* Slim Indeterminate Progress Rail */}
+        {/* Ultra-thin indeterminate refresh rail */}
         {isRefreshing && (
           <div className="relative h-[2px] w-full overflow-hidden bg-white/[0.04]">
-            <div className="animate-sync-rail h-full w-1/3 bg-gradient-to-r from-amber-500 via-emerald-400 to-amber-400" />
+            <div className="animate-sync-rail h-full w-1/3 bg-gradient-to-r from-sky-400 via-[#10B981] to-sky-400" />
           </div>
         )}
       </header>
 
-      {/* Main Scrollable Home Feed */}
-      <main className="mx-auto max-w-2xl space-y-3.5 px-4 pt-3.5">
-        {!inTauri && (
-          <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-200">
-            <WifiOff className="h-4 w-4 shrink-0" />
-            <span>Preview mode — launch inside the CineTracker Android app to load live data.</span>
-          </div>
-        )}
-
-        {snapshot.is_offline_cache && uniqueMovies.length > 0 && (
-          <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2.5 text-[11px] text-amber-200">
-            <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
-            <span>Showing saved offline snapshot. Pull down to refresh when back online.</span>
-          </div>
-        )}
-
+      {/* Main Content */}
+      <main className="mx-auto max-w-2xl space-y-4 px-4 pt-4">
         {errorBanner && (
-          <div className="flex items-start justify-between gap-2.5 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
+          <div className="liquid-glass flex items-start justify-between gap-2.5 rounded-2xl border-rose-500/25 px-3.5 py-2.5 text-[12px] text-rose-200">
             <div className="flex min-w-0 items-start gap-2">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <p className="break-words text-[11px] leading-snug">{errorBanner.message}</p>
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <p className="break-words leading-snug">{errorBanner.message}</p>
             </div>
             <button
               type="button"
               onClick={() => setErrorBanner(null)}
-              className="shrink-0 rounded p-1 text-rose-300"
+              className="shrink-0 rounded-full p-1 text-rose-300 hover:bg-white/[0.06]"
               aria-label="Dismiss error"
             >
               <X className="h-3.5 w-3.5" />
@@ -479,100 +512,172 @@ export function App() {
           </div>
         )}
 
-        {/* Compact Summary Header */}
-        {uniqueMovies.length > 0 && (
-          <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-gradient-to-r from-[#0E1119] to-[#121622] px-4 py-3">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-500/25 bg-amber-500/10 text-amber-300">
-                <Film className="h-4 w-4" />
+        {activeTab === "home" && (
+          <>
+            {/* Compact Single-Row Summary Strip */}
+            <section className="liquid-glass flex items-center justify-between gap-3 rounded-2xl px-4 py-2.5">
+              <div className="flex min-w-0 items-center gap-2 text-[12px]">
+                <span className="shrink-0 font-semibold text-[#F4F4F5] tabular-nums">
+                  {homeMovies.length} {homeMovies.length === 1 ? "release" : "releases"}
+                </span>
+                <span className="text-white/20">·</span>
+                <span className="truncate text-[#A1A1AA]">{trackingScopeLabel}</span>
               </div>
-              <div>
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                  {hasActiveFilters ? "Filtered Releases" : "Active Movies"}
-                </p>
-                <p className="font-mono text-sm font-bold text-zinc-50 tabular-nums">
-                  {hasActiveFilters
-                    ? `${filteredMovies.length} of ${uniqueMovies.length}`
-                    : `${uniqueMovies.length} tracked`}
-                </p>
-              </div>
-            </div>
+              {homeMovies.length > 0 && (
+                <span className="shrink-0 text-[12px] font-semibold text-emerald-300 tabular-nums">
+                  {formatCrores(combinedHomeWorldwide, { compact: true })}
+                </span>
+              )}
+            </section>
 
-            <div className="text-right">
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                Combined Worldwide
-              </p>
-              <p className="font-mono text-sm font-bold text-amber-300 tabular-nums">
-                {formatCrores(totalWorldwide)}
-              </p>
-            </div>
-          </section>
-        )}
-
-        {/* Search Input with Instant Clear */}
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
-          <input
-            type="text"
-            inputMode="search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search movies, language, cast, verdict…"
-            aria-label="Search movies"
-            className="h-11 w-full rounded-2xl border border-white/[0.08] bg-[#0E1119] pl-10 pr-10 text-[13px] text-zinc-100 placeholder:text-zinc-500 focus:border-amber-500/45 focus:outline-none"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery("")}
-              className="absolute right-2.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-white/[0.06] text-zinc-300 hover:bg-white/10"
-              aria-label="Clear search"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
-
-        {/* Language Filter Chips */}
-        <div className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5">
-          {LANGUAGE_CHIPS.map((chip) => {
-            const active = selectedLang === chip.id;
-            const count = languageCounts.get(chip.id) ?? 0;
-            if (chip.id !== "All" && count === 0 && !active) return null;
-            return (
-              <button
-                key={chip.id}
-                type="button"
-                onClick={() => setSelectedLang(chip.id)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition ${
-                  active
-                    ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
-                    : "border-white/[0.08] bg-[#0E1119] text-zinc-300 hover:border-white/20"
-                }`}
-              >
-                <span>{chip.label}</span>
-                {uniqueMovies.length > 0 && (
-                  <span
-                    className={`font-mono text-[10px] tabular-nums ${
-                      active ? "text-amber-300" : "text-zinc-500"
+            {/* Smooth Horizontally Scrollable Language Filter Chips */}
+            <div className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5">
+              {homeLanguageChips.map((chip) => {
+                const active = selectedLang === chip.id;
+                const count = languageCounts.get(chip.id) ?? 0;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => setSelectedLang(chip.id)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[12px] font-semibold transition active:scale-[0.97] ${
+                      active
+                        ? "border-transparent bg-[#F4F4F5] text-[#09090B] shadow-sm"
+                        : "border-white/[0.08] bg-[#141417]/75 text-[#A1A1AA] hover:border-white/[0.15] hover:text-[#F4F4F5]"
                     }`}
                   >
-                    {count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+                    <span>{chip.label}</span>
+                    {uniqueMovies.length > 0 && (
+                      <span
+                        className={`text-[11px] tabular-nums ${
+                          active ? "text-[#09090B]/60" : "text-zinc-500"
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
 
-        {/* Sort Control Row */}
-        {filteredMovies.length > 1 && (
-          <div className="flex items-center justify-between gap-2 px-0.5">
-            <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-              <ArrowUpDown className="h-3 w-3" />
-              Sort by
-            </span>
-            <div className="no-scrollbar flex gap-1.5 overflow-x-auto">
+            {/* Movie Cards Feed */}
+            {loading ? (
+              <div className="space-y-3">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div
+                    key={i}
+                    className="liquid-glass h-[182px] animate-pulse rounded-2xl"
+                  />
+                ))}
+              </div>
+            ) : homeMovies.length === 0 ? (
+              <EmptyState
+                offline={snapshot.is_offline_cache || !inTauri}
+                title={
+                  uniqueMovies.length === 0
+                    ? snapshot.is_offline_cache
+                      ? "No offline snapshot saved"
+                      : !inTauri
+                        ? "Preview mode"
+                        : "No box office data yet"
+                    : `No ${selectedLang} releases right now`
+                }
+                description={
+                  uniqueMovies.length === 0
+                    ? !inTauri
+                      ? "Open CineTracker inside the Android app to load live box office collections."
+                      : "Pull down to refresh once connected to load the latest theatrical numbers."
+                    : "Try switching back to All languages."
+                }
+                actionLabel={
+                  uniqueMovies.length === 0 && inTauri
+                    ? isRefreshing
+                      ? "Refreshing…"
+                      : "Try Refreshing"
+                    : selectedLang !== "All"
+                      ? "Show All Releases"
+                      : undefined
+                }
+                actionDisabled={isRefreshing}
+                onAction={
+                  uniqueMovies.length === 0 && inTauri
+                    ? () => void handleRefresh()
+                    : selectedLang !== "All"
+                      ? () => setSelectedLang("All")
+                      : undefined
+                }
+              />
+            ) : (
+              <div className="space-y-3">
+                {homeMovies.map((movie) => (
+                  <MovieCard
+                    key={movie.movie_slug}
+                    movie={movie}
+                    onSelect={(m) => setSelectedSlug(m.movie_slug)}
+                  />
+                ))}
+                <p className="pt-1 text-center text-[11px] text-zinc-500">
+                  Pull down to refresh · Tap any movie for day-by-day numbers
+                </p>
+              </div>
+            )}
+          </>
+        )}
+
+        {activeTab === "search" && (
+          <>
+            {/* Liquid-Glass Search Input */}
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#A1A1AA]" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                inputMode="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search title, language, cast, verdict…"
+                aria-label="Search movies"
+                className="liquid-glass h-12 w-full rounded-2xl pl-10 pr-10 text-[14px] text-[#F4F4F5] placeholder:text-zinc-500 focus:border-white/25 focus:outline-none"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute right-2.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-white/[0.08] text-zinc-200 hover:bg-white/[0.14]"
+                  aria-label="Clear search"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {/* Filter Chips */}
+            <div className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5">
+              {LANGUAGE_CHIPS.map((chip) => {
+                const active = selectedLang === chip.id;
+                const count = languageCounts.get(chip.id) ?? 0;
+                if (chip.id !== "All" && count === 0 && !active) return null;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => setSelectedLang(chip.id)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[12px] font-semibold transition ${
+                      active
+                        ? "border-transparent bg-[#F4F4F5] text-[#09090B]"
+                        : "border-white/[0.08] bg-[#141417]/75 text-[#A1A1AA] hover:text-[#F4F4F5]"
+                    }`}
+                  >
+                    {chip.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Sort Segmented Row */}
+            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
+              <span className="mr-1 shrink-0 text-[11px] font-medium text-[#A1A1AA]">Sort:</span>
               {SORT_OPTIONS.map((opt) => {
                 const active = sortBy === opt.id;
                 return (
@@ -580,10 +685,10 @@ export function App() {
                     key={opt.id}
                     type="button"
                     onClick={() => setSortBy(opt.id)}
-                    className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                    className={`shrink-0 rounded-full border px-3 py-1 text-[11px] font-medium transition ${
                       active
-                        ? "bg-white/10 text-amber-200"
-                        : "text-zinc-400 hover:text-zinc-200"
+                        ? "border-[#10B981]/35 bg-[#10B981]/[0.14] text-emerald-300"
+                        : "border-white/[0.07] bg-white/[0.03] text-[#A1A1AA] hover:text-[#F4F4F5]"
                     }`}
                   >
                     {opt.label}
@@ -591,127 +696,114 @@ export function App() {
                 );
               })}
             </div>
-          </div>
+
+            {searchResults.length === 0 ? (
+              <EmptyState
+                offline={false}
+                title="No matching releases"
+                description="Try a different title, cast member, or verdict keyword."
+                actionLabel={searchQuery || selectedLang !== "All" ? "Clear Search" : undefined}
+                onAction={() => {
+                  setSearchQuery("");
+                  setSelectedLang("All");
+                }}
+              />
+            ) : (
+              <div className="space-y-3">
+                <p className="px-1 text-[11px] font-medium text-[#A1A1AA] tabular-nums">
+                  {searchResults.length} {searchResults.length === 1 ? "result" : "results"}
+                </p>
+                {searchResults.map((movie) => (
+                  <MovieCard
+                    key={movie.movie_slug}
+                    movie={movie}
+                    onSelect={(m) => setSelectedSlug(m.movie_slug)}
+                  />
+                ))}
+              </div>
+            )}
+          </>
         )}
 
-        {/* Movie Feed Cards */}
-        {loading ? (
-          <div className="space-y-3">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <div
-                key={i}
-                className="h-[196px] animate-pulse rounded-2xl border border-white/[0.05] bg-[#0E1119]"
-              />
-            ))}
-          </div>
-        ) : filteredMovies.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-3xl border border-dashed border-white/10 bg-[#0E1119]/60 px-6 py-14 text-center">
-            {snapshot.is_offline_cache ? (
-              <WifiOff className="h-8 w-8 text-amber-400/80" />
-            ) : uniqueMovies.length === 0 ? (
-              <Film className="h-8 w-8 text-amber-400/80" />
-            ) : (
-              <Search className="h-8 w-8 text-zinc-400" />
-            )}
-            <h2 className="mt-3 font-display text-base font-bold text-zinc-100">
-              {uniqueMovies.length === 0
-                ? snapshot.is_offline_cache
-                  ? "No Saved Data Offline"
-                  : "No Box Office Data Yet"
-                : "No Matching Movies"}
-            </h2>
-            <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-zinc-400">
-              {uniqueMovies.length === 0
-                ? "Pull down to refresh once you are online to load live theatrical collections."
-                : "No movies match your current search or language filter."}
-            </p>
-            {uniqueMovies.length === 0 && inTauri ? (
-              <button
-                type="button"
-                onClick={() => void handleRefresh()}
-                disabled={isRefreshing}
-                className="mt-4 inline-flex items-center gap-2 rounded-2xl bg-amber-500 px-5 py-2.5 text-xs font-bold text-zinc-950 disabled:opacity-60"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
-                {isRefreshing ? "Refreshing…" : "Try Refreshing"}
-              </button>
-            ) : hasActiveFilters ? (
-              <button
-                type="button"
-                onClick={clearFilters}
-                className="mt-4 rounded-2xl border border-amber-500/40 bg-amber-500/15 px-5 py-2.5 text-xs font-semibold text-amber-200"
-              >
-                Clear Filters
-              </button>
-            ) : null}
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {filteredMovies.map((movie) => (
-              <MovieCard
-                key={movie.movie_slug}
-                movie={movie}
-                onSelect={(m) => setSelectedSlug(m.movie_slug)}
-              />
-            ))}
-            <p className="pt-1 text-center font-mono text-[10px] text-zinc-500">
-              Pull down anywhere on top to refresh · Tap a card for day-by-day numbers
-            </p>
-          </div>
+        {activeTab === "settings" && (
+          <SettingsView
+            settings={snapshot.settings}
+            configStatus={snapshot.config_status}
+            lastUpdatedInfo={lastUpdatedInfo}
+            fallbackLastUpdatedIst={snapshot.last_updated_ist}
+            cachedCount={uniqueMovies.length}
+            isOffline={snapshot.is_offline_cache}
+            updateStatus={updateInfo}
+            checkingUpdate={checkingUpdate}
+            updateError={updateError}
+            onCheckUpdate={handleCheckUpdate}
+            onOpenUpdateModal={openUpdateModal}
+            onSaveSettings={handleSaveSettings}
+          />
         )}
       </main>
 
-      {/* Clean 2-Tab Bottom Navigation Bar */}
-      <nav className="safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-white/[0.08] bg-[#090A0F]/94 backdrop-blur-xl">
-        <div className="mx-auto grid max-w-2xl grid-cols-2 px-6 pt-2">
-          <NavButton
-            active={!settingsOpen}
-            icon={<Home className="h-5 w-5" />}
+      {/* Floating Frosted Glass Bottom Navigation with Gliding Active Pill (NO Sync tab) */}
+      <nav
+        aria-label="Primary navigation"
+        className="safe-bottom-float pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-4"
+      >
+        <div className="liquid-glass-bar pointer-events-auto relative grid w-full max-w-[340px] grid-cols-3 rounded-full border border-white/[0.11] p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.08)]">
+          {/* GPU-accelerated sliding glass pill indicator */}
+          <div aria-hidden="true" className="pointer-events-none absolute inset-1.5">
+            <div
+              className="nav-glide-pill h-full w-1/3 rounded-full"
+              style={{ transform: `translate3d(${activeTabIndex * 100}%, 0, 0)` }}
+            />
+          </div>
+
+          <NavTab
+            active={activeTab === "home"}
+            icon={<Home className="h-[19px] w-[19px]" strokeWidth={activeTab === "home" ? 2.25 : 1.75} />}
             label="Home"
-            onClick={() => setSettingsOpen(false)}
+            onClick={() => switchTab("home")}
           />
-          <NavButton
-            active={settingsOpen}
+          <NavTab
+            active={activeTab === "search"}
+            icon={
+              <Search className="h-[19px] w-[19px]" strokeWidth={activeTab === "search" ? 2.25 : 1.75} />
+            }
+            label="Search"
+            onClick={() => switchTab("search")}
+          />
+          <NavTab
+            active={activeTab === "settings"}
             badge={Boolean(updateInfo?.available)}
-            icon={<Settings className="h-5 w-5" />}
+            icon={
+              <Settings
+                className="h-[19px] w-[19px]"
+                strokeWidth={activeTab === "settings" ? 2.25 : 1.75}
+              />
+            }
             label="Settings"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => switchTab("settings")}
           />
         </div>
       </nav>
 
-      {/* Modals & Sheets */}
+      {/* Movie Detail Bottom Sheet */}
       <MovieDetailSheet movie={selectedMovie} onClose={() => setSelectedSlug(null)} />
 
-      <SettingsSheet
-        open={settingsOpen}
-        settings={snapshot.settings}
-        configStatus={snapshot.config_status}
-        updateStatus={updateInfo}
-        checkingUpdate={checkingUpdate}
-        updateError={updateError}
-        onCheckUpdate={handleCheckUpdate}
-        onOpenUpdateModal={() => {
-          setSettingsOpen(false);
-          openUpdateModal();
-        }}
-        onSave={handleSaveSettings}
-        onClose={() => setSettingsOpen(false)}
-      />
-
+      {/* OTA APK Update Modal */}
       <UpdateModal
         info={updateModalOpen ? updateInfo : null}
         progress={updateProgress}
         installing={installingUpdate}
         error={updateError}
         onInstall={() => void handleInstallUpdate()}
+        onDownloadViaBrowser={(url) => void handleDownloadViaBrowser(url)}
         onClose={closeUpdateModal}
       />
     </div>
   );
 }
 
-function NavButton({
+function NavTab({
   active,
   icon,
   label,
@@ -728,18 +820,66 @@ function NavButton({
     <button
       type="button"
       onClick={onClick}
-      className={`relative flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-xl transition ${
-        active ? "text-amber-300" : "text-zinc-400 hover:text-zinc-200"
+      aria-current={active ? "page" : undefined}
+      className={`relative z-10 flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-full transition-colors duration-300 ease-out active:scale-[0.96] ${
+        active ? "text-[#F4F4F5]" : "text-[#A1A1AA]/80 hover:text-zinc-200"
       }`}
     >
-      <div className="relative">
+      <div
+        className={`relative transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          active ? "scale-105 opacity-100" : "scale-95 opacity-80"
+        }`}
+      >
         {icon}
         {badge && (
-          <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-400" />
+          <span className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-[#10B981] ring-2 ring-[#111115]" />
         )}
       </div>
-      <span className="text-[10px] font-semibold">{label}</span>
+      <span
+        className={`text-[10px] tracking-[0.015em] transition-all duration-300 ease-out ${
+          active ? "font-semibold opacity-100" : "font-medium opacity-75"
+        }`}
+      >
+        {label}
+      </span>
     </button>
+  );
+}
+
+function EmptyState({
+  offline,
+  title,
+  description,
+  actionLabel,
+  actionDisabled,
+  onAction,
+}: {
+  offline: boolean;
+  title: string;
+  description: string;
+  actionLabel?: string;
+  actionDisabled?: boolean;
+  onAction?: () => void;
+}) {
+  return (
+    <div className="liquid-glass flex flex-col items-center justify-center rounded-3xl px-6 py-14 text-center">
+      <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.04] text-[#A1A1AA]">
+        {offline ? <WifiOff className="h-5 w-5 text-amber-300" /> : <Film className="h-5 w-5" />}
+      </div>
+      <h2 className="mt-3.5 text-[15px] font-semibold text-[#F4F4F5]">{title}</h2>
+      <p className="mt-1 max-w-xs text-[12px] leading-relaxed text-[#A1A1AA]">{description}</p>
+      {actionLabel && onAction && (
+        <button
+          type="button"
+          onClick={onAction}
+          disabled={actionDisabled}
+          className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[#F4F4F5] px-5 py-2 text-[12px] font-semibold text-[#09090B] transition active:scale-[0.97] disabled:opacity-60"
+        >
+          {actionDisabled && <RefreshCw className="h-3.5 w-3.5 animate-spin" />}
+          {actionLabel}
+        </button>
+      )}
+    </div>
   );
 }
 

@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowDownRight, ArrowUpRight, ChevronRight, Lock } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, ChevronRight } from "lucide-react";
 import {
+  compactLanguageTag,
   dedupeAndSortBreakdown,
   formatCrores,
-  fullLanguageLabel,
   getInitials,
-  getLanguageBadgeClass,
   getMovieOccupancy,
   getMovieRunDay,
   getVerdictBadge,
@@ -17,18 +16,18 @@ interface MovieCardProps {
   onSelect: (movie: MovieRecord) => void;
 }
 
-function MiniTrendSparkline({ entries }: { entries: DailyCollectionEntry[] }) {
+function MiniSparkline({ entries }: { entries: DailyCollectionEntry[] }) {
   if (entries.length < 2) {
     return (
-      <span className="font-mono text-[10px] text-zinc-400">
-        {entries.length === 1 ? "Opening day" : "Tracking live"}
+      <span className="text-[11px] text-[#A1A1AA]">
+        {entries.length === 1 ? "Opening day" : "Tracking"}
       </span>
     );
   }
   const slice = entries.slice(-10);
   const maxVal = Math.max(0.01, ...slice.map((d) => d.india_net_cr));
-  const w = 64;
-  const h = 20;
+  const w = 58;
+  const h = 18;
   const pts = slice
     .map((d, i) => {
       const x = (i / (slice.length - 1)) * w;
@@ -37,14 +36,13 @@ function MiniTrendSparkline({ entries }: { entries: DailyCollectionEntry[] }) {
     })
     .join(" ");
   const rising = slice[slice.length - 1].india_net_cr >= slice[slice.length - 2].india_net_cr;
-  const stroke = rising ? "#34D399" : "#F59E0B";
 
   return (
-    <svg viewBox={`0 0 ${w} ${h}`} className="h-[20px] w-[64px] shrink-0" aria-hidden="true">
+    <svg viewBox={`0 0 ${w} ${h}`} className="h-[18px] w-[58px] shrink-0" aria-hidden="true">
       <polyline
         fill="none"
-        stroke={stroke}
-        strokeWidth="2"
+        stroke={rising ? "#10B981" : "#F59E0B"}
+        strokeWidth="1.75"
         strokeLinecap="round"
         strokeLinejoin="round"
         points={pts}
@@ -69,19 +67,18 @@ export function MovieCard({ movie, onSelect }: MovieCardProps) {
   const runDay = getMovieRunDay(movie, latestDay);
   const verdict = getVerdictBadge(movie.verdict);
   const occ = getMovieOccupancy(movie, latestDay);
-  const language = fullLanguageLabel(movie.language);
-  const langBadgeClass = getLanguageBadgeClass(movie.language);
+  const langTag = compactLanguageTag(movie.language);
   const worldwideValue = movie.worldwide_gross_cr ?? movie.india_gross_cr;
 
   return (
     <button
       type="button"
       onClick={() => onSelect(movie)}
-      className="group flex w-full flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#0E1119] text-left transition duration-150 hover:border-amber-500/30 active:scale-[0.99] focus:outline-none focus:ring-2 focus:ring-amber-500/45"
+      className="liquid-glass group flex w-full flex-col overflow-hidden rounded-2xl text-left transition duration-150 hover:border-white/[0.15] active:scale-[0.985] focus:outline-none focus:ring-2 focus:ring-[#10B981]/40"
     >
-      {/* Top Row: Poster + Title + Badges */}
-      <div className="flex items-start gap-3 p-3.5 pb-3">
-        <div className="relative h-[78px] w-[54px] shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#171C2B]">
+      {/* Top Row: Poster + Title + Meta + Verdict Pill aligned right */}
+      <div className="flex items-start gap-3 p-4 pb-3.5">
+        <div className="relative h-[52px] w-[38px] shrink-0 overflow-hidden rounded-lg border border-white/[0.1] bg-[#1C1C21]">
           {movie.poster_url && !imgFailed ? (
             <img
               src={movie.poster_url}
@@ -91,70 +88,67 @@ export function MovieCard({ movie, onSelect }: MovieCardProps) {
               className="h-full w-full object-cover"
             />
           ) : (
-            <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1C2338] to-[#0D101A] font-display text-sm font-bold text-amber-400/90">
+            <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#232329] to-[#121216] text-[11px] font-semibold tracking-tight text-zinc-300">
               {getInitials(movie.title)}
-            </div>
-          )}
-          {movie.manual_override && (
-            <div
-              className="absolute bottom-1 right-1 rounded bg-black/80 p-0.5 text-amber-300"
-              title="Verified manual override"
-            >
-              <Lock className="h-2.5 w-2.5" />
             </div>
           )}
         </div>
 
-        <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <h3 className="line-clamp-2 font-display text-[15px] font-bold leading-snug text-zinc-50">
-            {movie.title}
-          </h3>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start justify-between gap-2">
+            <h3 className="min-w-0 flex-1 line-clamp-2 text-[15px] font-semibold leading-snug tracking-[-0.015em] text-[#F4F4F5]">
+              {movie.title}
+            </h3>
+            <span
+              className={`mt-0.5 max-w-[118px] shrink-0 truncate rounded-full px-2.5 py-0.5 text-[10px] font-semibold tracking-[0.01em] ${verdict.className}`}
+            >
+              {verdict.label}
+            </span>
+          </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${langBadgeClass}`}>
-              {language}
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <span className="rounded-md border border-white/[0.08] bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-zinc-200">
+              {langTag}
             </span>
             {runDay > 0 && (
-              <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200 tabular-nums">
+              <span className="rounded-md border border-white/[0.06] bg-white/[0.03] px-1.5 py-0.5 text-[10px] font-medium text-[#A1A1AA] tabular-nums">
                 Day {runDay}
               </span>
             )}
-            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${verdict.className}`}>
-              {verdict.label}
-            </span>
+            {occ !== null && (
+              <span className="text-[10px] font-medium text-[#A1A1AA] tabular-nums">
+                · {occ.toFixed(0)}% occ
+              </span>
+            )}
           </div>
         </div>
       </div>
 
-      {/* 3-Column Key Numbers Grid */}
-      <div className="mx-3.5 mb-3 grid grid-cols-3 gap-1.5 rounded-xl border border-white/[0.06] bg-[#090C13] p-2.5">
+      {/* 3-Column Numbers Grid (tabular-nums) */}
+      <div className="mx-4 mb-3.5 grid grid-cols-3 gap-2 rounded-xl border border-white/[0.06] bg-black/25 px-3 py-2.5">
         <div className="min-w-0">
-          <p className="truncate text-[9px] font-semibold uppercase tracking-wider text-zinc-400">
-            Worldwide
-          </p>
-          <p className="mt-0.5 truncate font-mono text-[13px] font-bold text-amber-300 tabular-nums sm:text-[14px]">
+          <p className="truncate text-[10px] font-medium text-[#A1A1AA]">Worldwide</p>
+          <p className="mt-0.5 truncate text-[14px] font-semibold tracking-[-0.01em] text-[#F4F4F5] tabular-nums">
             {formatCrores(worldwideValue, { compact: true })}
           </p>
         </div>
 
-        <div className="min-w-0 border-l border-white/[0.06] pl-2">
-          <p className="truncate text-[9px] font-semibold uppercase tracking-wider text-zinc-400">
-            India Net
-          </p>
-          <p className="mt-0.5 truncate font-mono text-[13px] font-bold text-zinc-50 tabular-nums sm:text-[14px]">
+        <div className="min-w-0 border-l border-white/[0.07] pl-2.5">
+          <p className="truncate text-[10px] font-medium text-[#A1A1AA]">India Net</p>
+          <p className="mt-0.5 truncate text-[14px] font-semibold tracking-[-0.01em] text-[#F4F4F5] tabular-nums">
             {formatCrores(movie.india_net_cr, { compact: true })}
           </p>
         </div>
 
-        <div className="min-w-0 border-l border-white/[0.06] pl-2">
+        <div className="min-w-0 border-l border-white/[0.07] pl-2.5">
           <div className="flex items-center justify-between gap-1">
-            <p className="truncate text-[9px] font-semibold uppercase tracking-wider text-zinc-400">
-              {latestDay ? (latestDay.day === 0 ? "Pre" : `Day ${latestDay.day}`) : "Latest Day"}
+            <p className="truncate text-[10px] font-medium text-[#A1A1AA]">
+              {latestDay ? (latestDay.day === 0 ? "Preview" : `Day ${latestDay.day}`) : "Latest Day"}
             </p>
             {latestDay?.change_pct !== null && latestDay?.change_pct !== undefined && (
               <span
-                className={`inline-flex shrink-0 items-center font-mono text-[9px] font-semibold tabular-nums ${
-                  latestDay.change_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                className={`inline-flex shrink-0 items-center text-[9px] font-semibold tabular-nums ${
+                  latestDay.change_pct >= 0 ? "text-emerald-400" : "text-amber-400"
                 }`}
               >
                 {latestDay.change_pct >= 0 ? (
@@ -166,34 +160,18 @@ export function MovieCard({ movie, onSelect }: MovieCardProps) {
               </span>
             )}
           </div>
-          <p className="mt-0.5 truncate font-mono text-[13px] font-bold text-emerald-300 tabular-nums sm:text-[14px]">
+          <p className="mt-0.5 truncate text-[14px] font-semibold tracking-[-0.01em] text-emerald-300 tabular-nums">
             {latestDay ? formatCrores(latestDay.india_net_cr, { compact: true }) : "—"}
           </p>
         </div>
       </div>
 
-      {/* Bottom Trend, Occupancy & Clear Tap Affordance */}
-      <div className="flex items-center justify-between gap-2 border-t border-white/[0.05] bg-[#0B0D14]/90 px-3.5 py-2">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <MiniTrendSparkline entries={sortedBreakdown} />
-          {occ !== null && (
-            <div className="flex shrink-0 items-center gap-1.5">
-              <div className="h-1.5 w-9 overflow-hidden rounded-full bg-zinc-800">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-amber-400"
-                  style={{ width: `${Math.min(100, Math.max(5, occ))}%` }}
-                />
-              </div>
-              <span className="font-mono text-[10px] font-semibold text-emerald-300 tabular-nums">
-                {occ.toFixed(0)}% occ
-              </span>
-            </div>
-          )}
-        </div>
-
-        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-semibold text-zinc-300 transition-colors group-hover:text-amber-300">
-          Breakdown
-          <ChevronRight className="h-3.5 w-3.5 text-amber-400/90 transition-transform group-hover:translate-x-0.5" />
+      {/* Subtle Tap-for-Details Footer */}
+      <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] px-4 py-2.5">
+        <MiniSparkline entries={sortedBreakdown} />
+        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-[#A1A1AA] transition-colors group-hover:text-[#F4F4F5]">
+          View breakdown
+          <ChevronRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
         </span>
       </div>
     </button>

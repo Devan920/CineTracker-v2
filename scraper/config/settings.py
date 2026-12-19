@@ -83,15 +83,18 @@ class Settings(BaseSettings):
     x_nitter_instances_raw: str | None = Field(default=None, alias="X_NITTER_INSTANCES")
 
     # Retry & Resilience thresholds
+    use_playwright: bool = Field(default=False, alias="USE_PLAYWRIGHT")
+    scrape_timeout_sec: int = Field(default=45, alias="SCRAPE_TIMEOUT_SEC", ge=10, le=600)
+    live_movie_limit: int = Field(default=18, alias="SCRAPE_LIVE_MOVIE_LIMIT", ge=5, le=200)
     retry_max_attempts: int = Field(default=3, alias="SCRAPE_MAX_RETRIES", ge=1, le=10)
-    retry_base_delay_sec: float = Field(default=2.0, ge=0.2, le=30.0)
-    retry_max_delay_sec: float = Field(default=30.0, ge=1.0, le=120.0)
-    request_timeout_sec: int = Field(default=25, ge=5, le=120)
-    playwright_timeout_ms: int = Field(default=30000, ge=5000, le=120000)
+    retry_base_delay_sec: float = Field(default=1.0, ge=0.2, le=30.0)
+    retry_max_delay_sec: float = Field(default=8.0, ge=1.0, le=120.0)
+    request_timeout_sec: int = Field(default=12, ge=3, le=120)
+    playwright_timeout_ms: int = Field(default=25000, ge=5000, le=120000)
 
-    # Rate-limiting jitter (1.5s - 4.0s required between page requests)
-    min_delay_sec: float = Field(default=1.5, alias="SCRAPE_MIN_DELAY_SEC", ge=0.0, le=30.0)
-    max_delay_sec: float = Field(default=4.0, alias="SCRAPE_MAX_DELAY_SEC", ge=0.0, le=60.0)
+    # Rate-limiting jitter
+    min_delay_sec: float = Field(default=0.1, alias="SCRAPE_MIN_DELAY_SEC", ge=0.0, le=30.0)
+    max_delay_sec: float = Field(default=0.4, alias="SCRAPE_MAX_DELAY_SEC", ge=0.0, le=60.0)
 
     # Reconciliation & Fuzzy Matching
     variance_threshold: float = Field(

@@ -18,6 +18,7 @@ export interface MovieRecord {
   poster_url: string | null;
   backdrop_url: string | null;
   trailer_youtube_id: string | null;
+  trailer_url: string | null;
   director: string | null;
   synopsis: string | null;
   cast_summary: string | null;
@@ -140,4 +141,13 @@ export interface UiError {
   code: string;
   message: string;
   retryable: boolean;
+}
+
+export interface TrailerInfo {
+  youtube_id: string | null;
+  watch_url: string | null;
+  embed_url: string | null;
+  thumbnail_url: string | null;
+  search_url: string;
+  is_direct: boolean;
 }

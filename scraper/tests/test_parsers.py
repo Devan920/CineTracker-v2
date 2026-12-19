@@ -913,6 +913,7 @@ def test_base_scraper_falls_back_to_playwright_on_403_or_cloudflare(
             max_delay_sec=0.0,
             retry_max_attempts=1,
             retry_base_delay_sec=0.2,
+            use_playwright=True,
         )
     )
 
@@ -927,6 +928,13 @@ def test_base_scraper_falls_back_to_playwright_on_403_or_cloudflare(
         def close(self) -> None:
             return None
 
+    class _FakeHttpxClient:
+        def get(self, *args: Any, **kwargs: Any) -> _ChallengeResp:
+            return _ChallengeResp()
+
+        def close(self) -> None:
+            return None
+
     playwright_called: list[str] = []
 
     def fake_playwright(url: str) -> str:
@@ -934,9 +942,75 @@ def test_base_scraper_falls_back_to_playwright_on_403_or_cloudflare(
         return "<html><body>Bypassed OK</body></html>"
 
     monkeypatch.setattr(scraper, "_get_session", lambda: _FakeSession())
+    monkeypatch.setattr(scraper, "_get_httpx_client", lambda: _FakeHttpxClient())
     monkeypatch.setattr(scraper, "_fetch_with_playwright", fake_playwright)
 
     html = scraper.fetch_html("https://www.sacnilk.com/test-protected")
     assert "Bypassed OK" in html
     assert playwright_called == ["https://www.sacnilk.com/test-protected"]
+
+
+def test_base_scraper_uses_httpx_fallback_and_skips_playwright_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scrapers.base_scraper import FetchError
+
+    scraper = SacnilkScraper(
+        settings=Settings(
+            min_delay_sec=0.0,
+            max_delay_sec=0.0,
+            retry_max_attempts=1,
+            retry_base_delay_sec=0.2,
+            use_playwright=False,
+        )
+    )
+
+    class _BlockedResp:
+        status_code = 403
+        text = "<html><title>Just a moment...</title>cf-browser-verification</html>"
+
+    class _OkResp:
+        status_code = 200
+        text = "<html><body>Fetched cleanly via httpx fallback</body></html>"
+
+    class _FakeSession:
+        def get(self, *args: Any, **kwargs: Any) -> _BlockedResp:
+            return _BlockedResp()
+
+        def close(self) -> None:
+            return None
+
+    class _FakeHttpxOk:
+        def get(self, *args: Any, **kwargs: Any) -> _OkResp:
+            return _OkResp()
+
+        def close(self) -> None:
+            return None
+
+    playwright_called: list[str] = []
+    monkeypatch.setattr(scraper, "_get_session", lambda: _FakeSession())
+    monkeypatch.setattr(scraper, "_get_httpx_client", lambda: _FakeHttpxOk())
+    monkeypatch.setattr(
+        scraper,
+        "_fetch_with_playwright",
+        lambda url: playwright_called.append(url) or "",
+    )
+
+    # First: httpx fallback succeeds without touching Playwright
+    html = scraper.fetch_html("https://www.sacnilk.com/httpx-ok")
+    assert "Fetched cleanly via httpx fallback" in html
+    assert playwright_called == []
+
+    # Second: even if both curl_cffi and httpx are blocked, Playwright stays disabled
+    class _FakeHttpxBlocked:
+        def get(self, *args: Any, **kwargs: Any) -> _BlockedResp:
+            return _BlockedResp()
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(scraper, "_get_httpx_client", lambda: _FakeHttpxBlocked())
+    with pytest.raises(FetchError):
+        scraper.fetch_html("https://www.sacnilk.com/still-blocked")
+    assert playwright_called == []
 

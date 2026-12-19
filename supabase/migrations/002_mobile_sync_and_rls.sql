@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS public.movies (
     poster_url              TEXT,
     backdrop_url            TEXT,
     trailer_youtube_id      TEXT,
+    trailer_url             TEXT,
     director                TEXT,
     synopsis                TEXT,
     cast_summary            TEXT,
@@ -60,6 +61,7 @@ ALTER TABLE public.movies
     ADD COLUMN IF NOT EXISTS latest_occupancy_pct NUMERIC(5, 2),
     ADD COLUMN IF NOT EXISTS latest_shows INTEGER,
     ADD COLUMN IF NOT EXISTS trailer_youtube_id TEXT,
+    ADD COLUMN IF NOT EXISTS trailer_url TEXT,
     ADD COLUMN IF NOT EXISTS director TEXT,
     ADD COLUMN IF NOT EXISTS synopsis TEXT;
 
@@ -164,6 +166,7 @@ GRANT SELECT (
     poster_url,
     backdrop_url,
     trailer_youtube_id,
+    trailer_url,
     director,
     synopsis,
     cast_summary,

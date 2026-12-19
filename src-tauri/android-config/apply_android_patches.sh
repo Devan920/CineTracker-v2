@@ -133,7 +133,7 @@ gradle_path.write_text(text, encoding="utf-8")
 print("Patched build.gradle.kts for release keystore signing.")
 PY
 
-# 4. Polish Android dark obsidian status bar & navigation bar colors (#090A0F), API-safe!
+# 4. Polish Android dark obsidian status bar & navigation bar colors (#09090B), API-safe!
 for THEME_FILE in "${APP_MAIN}/res/values/themes.xml" "${APP_MAIN}/res/values-night/themes.xml"; do
   if [ -f "${THEME_FILE}" ]; then
     python3 - "${THEME_FILE}" <<'PY'
@@ -148,9 +148,9 @@ if "cinetracker_dark_bars" in text:
 
 # Base attributes safe on API 23+ (windowLightNavigationBar goes in values-v27 below).
 items = """        <!-- cinetracker_dark_bars -->
-        <item name="android:windowBackground">#090A0F</item>
-        <item name="android:statusBarColor">#090A0F</item>
-        <item name="android:navigationBarColor">#090A0F</item>
+        <item name="android:windowBackground">#09090B</item>
+        <item name="android:statusBarColor">#09090B</item>
+        <item name="android:navigationBarColor">#09090B</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>"""
 

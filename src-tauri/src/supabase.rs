@@ -33,6 +33,7 @@ const OPTIONAL_COLUMNS: &[&str] = &[
     "latest_occupancy_pct",
     "latest_shows",
     "trailer_youtube_id",
+    "trailer_url",
 ];
 
 const SELECT_BASE_COLUMNS: &[&str] = &[
@@ -41,6 +42,7 @@ const SELECT_BASE_COLUMNS: &[&str] = &[
     "poster_url",
     "backdrop_url",
     "trailer_youtube_id",
+    "trailer_url",
     "india_net_cr",
     "india_gross_cr",
     "overseas_cr",
@@ -315,7 +317,12 @@ impl SupabaseClient {
             let mut obj = movie_to_supabase_map(rec, &now_utc, &now_ist, self.whitelabel);
 
             if let Some(existing) = existing_by_slug.get(&rec.movie_slug) {
-                for media_col in ["poster_url", "backdrop_url", "trailer_youtube_id"] {
+                for media_col in [
+                    "poster_url",
+                    "backdrop_url",
+                    "trailer_youtube_id",
+                    "trailer_url",
+                ] {
                     let is_empty = obj
                         .get(media_col)
                         .map(|v| v.is_null() || v.as_str() == Some(""))
@@ -533,6 +540,10 @@ fn movie_to_supabase_map(
     map.insert(
         "trailer_youtube_id".into(),
         serde_json::to_value(&rec.trailer_youtube_id).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "trailer_url".into(),
+        serde_json::to_value(&rec.trailer_url).unwrap_or(Value::Null),
     );
     map.insert(
         "cast_summary".into(),
