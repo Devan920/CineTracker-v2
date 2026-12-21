@@ -38,11 +38,9 @@ import {
   checkForUpdate,
   devLog,
   downloadAndInstallUpdate,
-  fetchPreviewOttReleases,
   fetchPreviewSupabaseMovies,
   getBoxOfficeData,
   getLastUpdated,
-  getOttReleases,
   isTauriRuntime,
   normalizeUiError,
   openExternalUrl,
@@ -154,20 +152,16 @@ export function App() {
     const init = async () => {
       if (!inTauri) {
         try {
-          const [previewMovies, previewOtt] = await Promise.all([
-            fetchPreviewSupabaseMovies(),
-            fetchPreviewOttReleases(),
-          ]);
-          if (active && (previewMovies || previewOtt.length > 0)) {
+          const previewMovies = await fetchPreviewSupabaseMovies();
+          if (active && previewMovies) {
             setSnapshot((prev) => ({
               ...prev,
-              movies: previewMovies ?? [],
-              ott_releases: previewOtt,
+              movies: previewMovies,
               last_updated: new Date().toISOString(),
               is_offline_cache: false,
               config_status: {
                 ...prev.config_status,
-                supabase_read_configured: Boolean(previewMovies),
+                supabase_read_configured: true,
               },
             }));
           }
@@ -252,15 +246,9 @@ export function App() {
     setIsRefreshing(true);
     try {
       const report = await syncNow();
-      const [freshSnap, freshOtt] = await Promise.all([
-        getBoxOfficeData().catch(() => null),
-        getOttReleases().catch(() => null),
-      ]);
+      const freshSnap = await getBoxOfficeData().catch(() => null);
       if (freshSnap) {
-        setSnapshot({
-          ...freshSnap,
-          ott_releases: Array.isArray(freshOtt) ? freshOtt : freshSnap.ott_releases,
-        });
+        setSnapshot(freshSnap);
       }
       if (report.error_message) {
         setErrorBanner({ code: "SYNC_PARTIAL", message: report.error_message, retryable: true });
@@ -686,11 +674,8 @@ export function App() {
               />
             )}
 
-            {/* Coming Soon OTT (Live Streaming Releases) */}
-            <OttReleasesSection
-              releases={snapshot.ott_releases ?? []}
-              loading={loading}
-            />
+            {/* OTT Releases (Coming Soon placeholder) */}
+            <OttReleasesSection />
 
             {/* Smooth Horizontally Scrollable Language Filter Chips */}
             <div className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5">

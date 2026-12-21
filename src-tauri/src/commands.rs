@@ -197,27 +197,35 @@ pub async fn refresh_from_supabase(
     let sb = SupabaseClient::for_read(&state.config, whitelabel)?;
     let mut movies = sb.fetch_movies(250).await?;
 
-    let mut ott_releases = match sb.fetch_ott_releases(30).await {
-        Ok(items) => items,
-        Err(err) => {
-            tracing::warn!("OTT releases read skipped: {err}");
-            Vec::new()
+    // Temporarily paused while the OTT Releases UI shows a "Coming Soon" placeholder.
+    // Flip to `true` to re-enable client-side OTT fetches without rebuilding backend scrapers.
+    const OTT_CLIENT_FETCH_ENABLED: bool = false;
+    let ott_releases = if OTT_CLIENT_FETCH_ENABLED {
+        let mut items = match sb.fetch_ott_releases(30).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!("OTT releases read skipped: {err}");
+                Vec::new()
+            }
+        };
+        if items.is_empty() {
+            if let Some(tmdb_key) = state.config.tmdb_api_key.as_deref() {
+                items = tmdb::fetch_upcoming_ott_releases(tmdb_key, 12).await;
+            }
         }
+        items.sort_by(|a, b| {
+            let ad = a.expected_release_date.as_deref().unwrap_or("");
+            let bd = b.expected_release_date.as_deref().unwrap_or("");
+            let au = a.last_updated.as_deref().unwrap_or("");
+            let bu = b.last_updated.as_deref().unwrap_or("");
+            bd.cmp(ad)
+                .then_with(|| bu.cmp(au))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        items
+    } else {
+        Vec::new()
     };
-    if ott_releases.is_empty() {
-        if let Some(tmdb_key) = state.config.tmdb_api_key.as_deref() {
-            ott_releases = tmdb::fetch_upcoming_ott_releases(tmdb_key, 12).await;
-        }
-    }
-    ott_releases.sort_by(|a, b| {
-        let ad = a.expected_release_date.as_deref().unwrap_or("");
-        let bd = b.expected_release_date.as_deref().unwrap_or("");
-        let au = a.last_updated.as_deref().unwrap_or("");
-        let bu = b.last_updated.as_deref().unwrap_or("");
-        bd.cmp(ad)
-            .then_with(|| bu.cmp(au))
-            .then_with(|| a.title.cmp(&b.title))
-    });
 
     if movies.is_empty() {
         if !ott_releases.is_empty() {
