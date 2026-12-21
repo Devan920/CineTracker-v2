@@ -1,0 +1,128 @@
+name: CI Build & Unit Tests (No Release)
+
+on:
+  push:
+    branches:
+      - main
+      - cinetracker-v3-update
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-app-and-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Build frontend (TypeScript + Vite)
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up Python 3.12 & syntax-check scrapers
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m py_compile \
+            scraper/config/settings.py \
+            scraper/database/supabase_sync.py \
+            scraper/enrichment/tmdb_client.py \
+            scraper/main.py \
+            scraper/scrapers/base_scraper.py \
+            scraper/scrapers/koimoi_scraper.py \
+            scraper/scrapers/sacnilk_scraper.py
+
+      - name: Install Linux Tauri system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Run headless Rust unit tests
+        working-directory: ./src-tauri
+        run: cargo test --lib --no-default-features
+
+      - name: Check full Tauri app feature (commands, lib, context)
+        working-directory: ./src-tauri
+        run: cargo check --lib
+
+      - name: Check headless CLI sync binary
+        working-directory: ./src-tauri
+        run: cargo check --no-default-features --bin cinetracker-sync
+
+  verify-android-target:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo registry & Android target artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK 27
+        uses: android-actions/setup-android@v4
+
+      - name: Install NDK 27 & export cross-compiler env
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          NDK_BIN="${ANDROID_HOME}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "${GITHUB_ENV}"
+          echo "CC_aarch64_linux_android=${NDK_BIN}/aarch64-linux-android24-clang" >> "${GITHUB_ENV}"
+          echo "AR_aarch64_linux_android=${NDK_BIN}/llvm-ar" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${NDK_BIN}/aarch64-linux-android24-clang" >> "${GITHUB_ENV}"
+          echo "CC_armv7_linux_androideabi=${NDK_BIN}/armv7a-linux-androideabi24-clang" >> "${GITHUB_ENV}"
+          echo "AR_armv7_linux_androideabi=${NDK_BIN}/llvm-ar" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=${NDK_BIN}/armv7a-linux-androideabi24-clang" >> "${GITHUB_ENV}"
+
+      - name: Check Rust Android targets (aarch64 + armv7, incl. JNI updater)
+        working-directory: ./src-tauri
+        run: |
+          cargo check --lib --no-default-features --target aarch64-linux-android
+          cargo check --lib --no-default-features --target armv7-linux-androideabi
