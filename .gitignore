@@ -6,6 +6,8 @@ src-tauri/.env
 scraper/.env
 .env.local
 .env.*.local
+.env.tmdb
+.env.github
 
 # Android signing secrets & generated build outputs
 *.jks

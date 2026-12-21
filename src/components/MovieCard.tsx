@@ -8,6 +8,7 @@ import {
   getMovieOccupancy,
   getMovieRunDay,
   getVerdictBadge,
+  isFiniteNumber,
   sanitizeHttpsUrl,
 } from "../formatters";
 import type { DailyCollectionEntry, MovieRecord } from "../types";
@@ -18,25 +19,35 @@ interface MovieCardProps {
 }
 
 function MiniSparkline({ entries }: { entries: DailyCollectionEntry[] }) {
-  if (entries.length < 2) {
+  if (!Array.isArray(entries) || entries.length < 2) {
     return (
       <span className="text-[11px] text-[#A1A1AA]">
-        {entries.length === 1 ? "Opening day" : "Tracking"}
+        {Array.isArray(entries) && entries.length === 1 ? "Opening day" : "Tracking"}
       </span>
     );
   }
   const slice = entries.slice(-10);
-  const maxVal = Math.max(0.01, ...slice.map((d) => d.india_net_cr));
+  const maxVal = Math.max(
+    0.01,
+    ...slice.map((d) => (isFiniteNumber(d?.india_net_cr) ? d.india_net_cr : 0))
+  );
   const w = 58;
   const h = 18;
   const pts = slice
     .map((d, i) => {
+      const val = isFiniteNumber(d?.india_net_cr) ? Math.max(0, d.india_net_cr) : 0;
       const x = (i / (slice.length - 1)) * w;
-      const y = h - 2 - (Math.max(0, d.india_net_cr) / maxVal) * (h - 4);
+      const y = h - 2 - (val / maxVal) * (h - 4);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(" ");
-  const rising = slice[slice.length - 1].india_net_cr >= slice[slice.length - 2].india_net_cr;
+  const lastVal = isFiniteNumber(slice[slice.length - 1]?.india_net_cr)
+    ? slice[slice.length - 1].india_net_cr
+    : 0;
+  const prevVal = isFiniteNumber(slice[slice.length - 2]?.india_net_cr)
+    ? slice[slice.length - 2].india_net_cr
+    : 0;
+  const rising = lastVal >= prevVal;
 
   return (
     <svg viewBox={`0 0 ${w} ${h}`} className="h-[18px] w-[58px] shrink-0" aria-hidden="true">
@@ -117,7 +128,7 @@ export function MovieCard({ movie, onSelect }: MovieCardProps) {
                 Day {runDay}
               </span>
             )}
-            {occ !== null && (
+            {isFiniteNumber(occ) && (
               <span className="text-[10px] font-medium text-[#A1A1AA] tabular-nums">
                 · {occ.toFixed(0)}% occ
               </span>
@@ -147,7 +158,7 @@ export function MovieCard({ movie, onSelect }: MovieCardProps) {
             <p className="truncate text-[10px] font-medium text-[#A1A1AA]">
               {latestDay ? (latestDay.day === 0 ? "Preview" : `Day ${latestDay.day}`) : "Latest Day"}
             </p>
-            {latestDay?.change_pct !== null && latestDay?.change_pct !== undefined && (
+            {isFiniteNumber(latestDay?.change_pct) && (
               <span
                 className={`inline-flex shrink-0 items-center text-[9px] font-semibold tabular-nums ${
                   latestDay.change_pct >= 0 ? "text-emerald-400" : "text-amber-400"

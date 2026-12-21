@@ -13,7 +13,7 @@ use crate::error::{AppError, UiError};
 use crate::models::{
     AppSettings, DashboardSnapshot, LastUpdatedInfo, LocalCacheSnapshot, MovieRecord, OttRelease,
     SupabaseSyncStats, SyncLogEntry, SyncProgressEvent, SyncReport, TrailerInfo, UpdateInfo,
-    UpdateProgressEvent,
+    UpdateProgressEvent, CACHE_SCHEMA_VERSION,
 };
 use crate::normalizer::{
     build_youtube_search_url, build_youtube_watch_url, extract_youtube_video_id, format_utc_to_ist,
@@ -138,6 +138,7 @@ impl AppState {
             guard.ott_releases.clone()
         };
         let snap = LocalCacheSnapshot {
+            schema_version: CACHE_SCHEMA_VERSION,
             movies,
             ott_releases: resolved_ott,
             last_updated: Some(last_updated),
@@ -194,7 +195,7 @@ pub async fn refresh_from_supabase(
 ) -> Result<usize, AppError> {
     let whitelabel = state.inner.read().await.settings.whitelabel_sources;
     let sb = SupabaseClient::for_read(&state.config, whitelabel)?;
-    let mut movies = sb.fetch_movies(120).await?;
+    let mut movies = sb.fetch_movies(250).await?;
 
     let mut ott_releases = match sb.fetch_ott_releases(24).await {
         Ok(items) => items,
@@ -239,9 +240,9 @@ pub async fn refresh_from_supabase(
         return Ok(0);
     }
 
-    // Defensive dedup & deterministic sort by day and worldwide gross desc.
-    let mut seen = std::collections::HashSet::new();
-    movies.retain(|m| !m.movie_slug.is_empty() && seen.insert(m.movie_slug.clone()));
+    // Defensive dedup & deterministic sort prioritizing newest active releases first.
+    let mut seen_slugs = std::collections::HashSet::new();
+    movies.retain(|m| !m.movie_slug.is_empty() && seen_slugs.insert(m.movie_slug.clone()));
     for m in &mut movies {
         let mut by_day = std::collections::BTreeMap::new();
         for entry in m.daily_breakdown.drain(..) {
@@ -259,7 +260,42 @@ pub async fn refresh_from_supabase(
         }
         m.daily_breakdown = by_day.into_values().collect();
     }
+    // Collapse duplicate slug aliases (e.g., `dune` vs `dune-part-three`) sharing title + release_date + language.
+    let mut best_by_key: std::collections::HashMap<(String, String, String), MovieRecord> =
+        std::collections::HashMap::new();
+    for m in movies {
+        let norm_key = (
+            crate::normalizer::normalize_title(&m.title, false),
+            m.release_date.clone().unwrap_or_default(),
+            m.language.trim().to_lowercase(),
+        );
+        match best_by_key.get(&norm_key) {
+            Some(prev) => {
+                let replace = m.last_scraped_at > prev.last_scraped_at
+                    || (m.last_scraped_at == prev.last_scraped_at
+                        && (m.daily_breakdown.len() > prev.daily_breakdown.len()
+                            || (m.daily_breakdown.len() == prev.daily_breakdown.len()
+                                && m.worldwide_gross_cr.unwrap_or(0.0)
+                                    > prev.worldwide_gross_cr.unwrap_or(0.0))));
+                if replace {
+                    best_by_key.insert(norm_key, m);
+                }
+            }
+            None => {
+                best_by_key.insert(norm_key, m);
+            }
+        }
+    }
+    let mut movies: Vec<MovieRecord> = best_by_key.into_values().collect();
     movies.sort_by(|a, b| {
+        let a_ts = chrono::DateTime::parse_from_rfc3339(&a.last_scraped_at)
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or(0);
+        let b_ts = chrono::DateTime::parse_from_rfc3339(&b.last_scraped_at)
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or(0);
+        let a_rel = a.release_date.as_deref().unwrap_or("");
+        let b_rel = b.release_date.as_deref().unwrap_or("");
         let aw = a
             .worldwide_gross_cr
             .or(a.india_gross_cr)
@@ -268,8 +304,9 @@ pub async fn refresh_from_supabase(
             .worldwide_gross_cr
             .or(b.india_gross_cr)
             .unwrap_or(b.india_net_cr);
-        bw.total_cmp(&aw)
-            .then_with(|| b.day_count.cmp(&a.day_count))
+        b_ts.cmp(&a_ts)
+            .then_with(|| b_rel.cmp(a_rel))
+            .then_with(|| bw.total_cmp(&aw))
     });
 
     let (now_utc, now_ist) = now_utc_and_ist();
@@ -759,7 +796,7 @@ pub fn resolve_movie_trailer(
         TrailerInfo {
             watch_url: Some(build_youtube_watch_url(&id)),
             embed_url: Some(format!(
-                "https://www.youtube-nocookie.com/embed/{id}?autoplay=1&rel=0&modestbranding=1&playsinline=1"
+                "https://www.youtube-nocookie.com/embed/{id}?rel=0&modestbranding=1&playsinline=1"
             )),
             thumbnail_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
             youtube_id: Some(id),
@@ -803,7 +840,7 @@ pub async fn lookup_official_trailer(
     Ok(Some(TrailerInfo {
         watch_url: Some(build_youtube_watch_url(&id)),
         embed_url: Some(format!(
-            "https://www.youtube-nocookie.com/embed/{id}?autoplay=1&rel=0&modestbranding=1&playsinline=1"
+            "https://www.youtube-nocookie.com/embed/{id}?rel=0&modestbranding=1&playsinline=1"
         )),
         thumbnail_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
         youtube_id: Some(id),

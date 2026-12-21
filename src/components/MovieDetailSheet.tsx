@@ -12,11 +12,14 @@ import {
   compactLanguageTag,
   dedupeAndSortBreakdown,
   formatCrores,
+  formatShowsCount,
   fullLanguageLabel,
   getInitials,
   getMovieOccupancy,
   getMovieRunDay,
   getVerdictBadge,
+  isFiniteNumber,
+  isValidYoutubeId,
   resolveTrailer,
   sanitizeHttpsUrl,
 } from "../formatters";
@@ -32,6 +35,7 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
   const [selectedDay, setSelectedDay] = useState<DailyCollectionEntry | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
   const [playingTrailer, setPlayingTrailer] = useState(false);
+  const [iframeFailed, setIframeFailed] = useState(false);
   const [trailerThumbFailed, setTrailerThumbFailed] = useState(false);
   const [trailerError, setTrailerError] = useState<string | null>(null);
   const [tmdbTrailer, setTmdbTrailer] = useState<TrailerInfo | null>(null);
@@ -47,27 +51,33 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
     [baseTrailer, tmdbTrailer]
   );
 
+  const movieSlug = movie?.movie_slug ?? null;
+  const movieTitle = movie?.title ?? "";
+  const movieReleaseDate = movie?.release_date ?? null;
+  const movieTmdbId = isFiniteNumber(movie?.tmdb_id) ? movie.tmdb_id : null;
+
   useEffect(() => {
     setImgFailed(false);
     setSelectedDay(null);
     setPlayingTrailer(false);
+    setIframeFailed(false);
     setTrailerThumbFailed(false);
     setTrailerError(null);
     setTmdbTrailer(null);
-  }, [movie?.movie_slug]);
+  }, [movieSlug]);
 
   useEffect(() => {
-    if (!movie || baseTrailer?.is_direct) return;
+    if (!movieSlug || !movieTitle.trim() || baseTrailer?.is_direct) return;
     let active = true;
-    void lookupOfficialTrailer(movie.title, movie.release_date, movie.tmdb_id).then((found) => {
-      if (active && found?.is_direct) {
+    void lookupOfficialTrailer(movieTitle, movieReleaseDate, movieTmdbId).then((found) => {
+      if (active && found?.is_direct && isValidYoutubeId(found.youtube_id)) {
         setTmdbTrailer(found);
       }
     });
     return () => {
       active = false;
     };
-  }, [movie, baseTrailer?.is_direct]);
+  }, [movieSlug, movieTitle, movieReleaseDate, movieTmdbId, baseTrailer?.is_direct]);
 
   useEffect(() => {
     setImgFailed(false);
@@ -76,6 +86,7 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
   useEffect(() => {
     setTrailerThumbFailed(false);
     setPlayingTrailer(false);
+    setIframeFailed(false);
   }, [trailer?.youtube_id]);
 
   useEffect(() => {
@@ -94,20 +105,41 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
 
   if (!movie) return null;
 
+  const safeTitle = typeof movie.title === "string" && movie.title.trim() ? movie.title : "Untitled";
   const verdict = getVerdictBadge(movie.verdict);
   const latestDay = breakdown.length > 0 ? breakdown[breakdown.length - 1] : null;
   const runDay = getMovieRunDay(movie, latestDay);
   const occ = getMovieOccupancy(movie, latestDay);
   const fullLang = fullLanguageLabel(movie.language);
   const langTag = compactLanguageTag(movie.language);
-  const maxVal = Math.max(0.01, ...breakdown.map((d) => d.india_net_cr));
-  const updatedLabel = movie.last_updated_ist ?? movie.last_updated ?? movie.last_scraped_at;
+  const maxVal = Math.max(
+    0.01,
+    ...breakdown.map((d) => (isFiniteNumber(d?.india_net_cr) ? d.india_net_cr : 0))
+  );
+  const updatedLabel =
+    (typeof movie.last_updated_ist === "string" && movie.last_updated_ist.trim()) ||
+    (typeof movie.last_updated === "string" && movie.last_updated.trim()) ||
+    (typeof movie.last_scraped_at === "string" && movie.last_scraped_at.trim()) ||
+    "—";
   const safePosterUrl = sanitizeHttpsUrl(movie.poster_url);
+  const safeTrailerEmbedUrl =
+    trailer && isValidYoutubeId(trailer.youtube_id) ? sanitizeHttpsUrl(trailer.embed_url) : null;
+
+  const handleClose = () => {
+    setPlayingTrailer(false);
+    setIframeFailed(false);
+    onClose();
+  };
 
   const handleOpenExternalTrailer = async (url: string) => {
     setTrailerError(null);
+    const safeUrl = sanitizeHttpsUrl(url);
+    if (!safeUrl) {
+      setTrailerError("Invalid trailer link.");
+      return;
+    }
     try {
-      await openExternalUrl(url);
+      await openExternalUrl(safeUrl);
     } catch (err) {
       setTrailerError(normalizeUiError(err).message);
     }
@@ -116,10 +148,10 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
   return (
     <div
       className="animate-fade-in fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-md sm:items-center sm:p-4"
-      onClick={onClose}
+      onClick={handleClose}
       role="dialog"
       aria-modal="true"
-      aria-label={`${movie.title} box office details`}
+      aria-label={`${safeTitle} box office details`}
     >
       <div
         className="liquid-glass-sheet animate-sheet-up flex max-h-[91dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-[24px] sm:rounded-[24px] sm:border"
@@ -151,11 +183,11 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
             <div className="min-w-0 flex-1">
               <div className="flex items-start justify-between gap-2">
                 <h2 className="break-words text-[19px] font-bold leading-tight tracking-[-0.02em] text-[#F4F4F5]">
-                  {movie.title}
+                  {safeTitle}
                 </h2>
                 <button
                   type="button"
-                  onClick={onClose}
+                  onClick={handleClose}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/[0.1] bg-white/[0.06] text-zinc-300 transition hover:bg-white/[0.12]"
                   aria-label="Close details"
                 >
@@ -204,13 +236,14 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
         {/* Scrollable Body */}
         <div className="overscroll-contain flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {/* Secondary Breakdown Row */}
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <MiniMetric label="India Gross" value={formatCrores(movie.india_gross_cr, { compact: true })} />
             <MiniMetric label="Overseas" value={formatCrores(movie.overseas_cr, { compact: true })} />
-            <MiniMetric label="Occupancy" value={occ !== null ? `${occ.toFixed(1)}%` : "—"} />
+            <MiniMetric label="Occupancy" value={isFiniteNumber(occ) ? `${occ.toFixed(1)}%` : "—"} />
+            <MiniMetric label="Shows" value={formatShowsCount(movie.latest_shows)} />
           </div>
 
-          {/* Watch Trailer Section (Liquid-Glass YouTube Preview or Search Fallback) */}
+          {/* Watch Trailer Section (Liquid-Glass YouTube Preview or Safe Fallback) */}
           {trailer && (
             <section className="rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3.5">
               <div className="mb-2.5 flex items-center justify-between gap-2">
@@ -227,28 +260,35 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
                 )}
               </div>
 
-              {trailer.is_direct && trailer.youtube_id && trailer.embed_url ? (
+              {trailer.is_direct &&
+              isValidYoutubeId(trailer.youtube_id) &&
+              safeTrailerEmbedUrl &&
+              !iframeFailed ? (
                 <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-white/[0.09] bg-[#0B0B0E]">
                   {playingTrailer ? (
                     <iframe
-                      src={trailer.embed_url}
-                      title={`${movie.title} Official Trailer`}
+                      key={trailer.youtube_id}
+                      src={safeTrailerEmbedUrl}
+                      title={`${safeTitle} Official Trailer`}
                       className="h-full w-full"
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                      loading="lazy"
+                      sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
+                      allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
                       referrerPolicy="strict-origin-when-cross-origin"
+                      onError={() => setIframeFailed(true)}
                       allowFullScreen
                     />
                   ) : (
                     <button
                       type="button"
                       onClick={() => setPlayingTrailer(true)}
-                      aria-label={`Play ${movie.title} official trailer`}
+                      aria-label={`Play ${safeTitle} official trailer`}
                       className="group relative flex h-full w-full items-center justify-center overflow-hidden"
                     >
                       {trailer.thumbnail_url && !trailerThumbFailed ? (
                         <img
                           src={trailer.thumbnail_url}
-                          alt={`${movie.title} trailer thumbnail`}
+                          alt={`${safeTitle} trailer thumbnail`}
                           loading="lazy"
                           onError={() => setTrailerThumbFailed(true)}
                           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
@@ -320,7 +360,7 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
                     ? `${selectedDay.day === 0 ? "Preview" : `Day ${selectedDay.day}`} · ${formatCrores(
                         selectedDay.india_net_cr,
                         { compact: true }
-                      )}${selectedDay.occupancy_pct !== null ? ` · ${selectedDay.occupancy_pct.toFixed(1)}%` : ""}`
+                      )}${isFiniteNumber(selectedDay.occupancy_pct) ? ` · ${selectedDay.occupancy_pct.toFixed(1)}%` : ""}`
                     : "Tap a bar"}
                 </span>
               </div>
@@ -394,7 +434,7 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
                           {formatCrores(d.india_net_cr, { compact: true })}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 text-right text-[11px]">
-                          {d.change_pct !== null ? (
+                          {isFiniteNumber(d.change_pct) ? (
                             <span
                               className={`inline-flex items-center justify-end font-medium ${
                                 d.change_pct >= 0 ? "text-emerald-400" : "text-amber-400"
@@ -412,7 +452,7 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
                           )}
                         </td>
                         <td className="whitespace-nowrap px-4 py-2.5 text-right text-[11px] text-zinc-300">
-                          {d.occupancy_pct !== null ? `${d.occupancy_pct.toFixed(0)}%` : "—"}
+                          {isFiniteNumber(d.occupancy_pct) ? `${d.occupancy_pct.toFixed(0)}%` : "—"}
                         </td>
                       </tr>
                     ))}

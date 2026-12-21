@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 
 use crate::error::AppResult;
-use crate::models::{AppSettings, LocalCacheSnapshot};
+use crate::models::{AppSettings, LocalCacheSnapshot, CACHE_SCHEMA_VERSION};
 
 const CACHE_FILE: &str = "box_office_cache.json";
 const SETTINGS_FILE: &str = "settings.json";
@@ -37,15 +37,22 @@ impl LocalCache {
         self.base_dir.join(SETTINGS_FILE)
     }
 
-    /// Loads cached snapshot safely; returns empty default if absent or corrupted.
+    /// Loads cached snapshot safely; returns empty default if absent, corrupted,
+    /// or written under an older `CACHE_SCHEMA_VERSION`.
     pub async fn load_snapshot(&self) -> LocalCacheSnapshot {
-        read_json_or_default(&self.cache_path()).await
+        let snap: LocalCacheSnapshot = read_json_or_default(&self.cache_path()).await;
+        if snap.schema_version != CACHE_SCHEMA_VERSION {
+            return LocalCacheSnapshot::default();
+        }
+        snap
     }
 
     /// Writes snapshot atomically via temp-file rename so abrupt OS kills never corrupt cache.
     pub async fn save_snapshot(&self, snapshot: &LocalCacheSnapshot) -> AppResult<()> {
         let _guard = self.write_lock.lock().await;
-        write_json_atomic(&self.cache_path(), snapshot).await
+        let mut stamped = snapshot.clone();
+        stamped.schema_version = CACHE_SCHEMA_VERSION;
+        write_json_atomic(&self.cache_path(), &stamped).await
     }
 
     pub async fn load_settings(&self, fallback: AppSettings) -> AppSettings {
@@ -108,6 +115,7 @@ mod tests {
         assert!(cache.load_snapshot().await.movies.is_empty());
 
         let snap = LocalCacheSnapshot {
+            schema_version: CACHE_SCHEMA_VERSION,
             movies: Vec::new(),
             ott_releases: Vec::new(),
             last_updated: Some("2026-12-18T18:00:00Z".into()),
@@ -119,10 +127,20 @@ mod tests {
             .await
             .expect("save should succeed");
         let loaded = cache.load_snapshot().await;
+        assert_eq!(loaded.schema_version, CACHE_SCHEMA_VERSION);
         assert_eq!(
             loaded.last_updated_ist.as_deref(),
             Some("18 Dec 2026, 11:30 PM IST")
         );
+
+        // Older cache schema versions must be discarded so fresh Supabase rows take precedence.
+        tokio::fs::write(
+            cache.cache_path(),
+            r#"{"schema_version":1,"movies":[],"last_updated":"2026-11-28T00:00:00Z"}"#,
+        )
+        .await
+        .expect("write stale schema");
+        assert!(cache.load_snapshot().await.last_updated.is_none());
 
         // Concurrent saves must not corrupt or leave dangling .tmp files.
         let c1 = std::sync::Arc::new(cache);

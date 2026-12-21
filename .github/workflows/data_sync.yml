@@ -54,6 +54,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
           SYNC_LANGUAGES: ${{ inputs.languages || 'Pan-India,Malayalam,Tamil' }}
           SCRAPE_MAX_MOVIES: "28"
           SCRAPE_CONCURRENCY: "2"
@@ -63,6 +64,7 @@ jobs:
           echo "ENV check: SUPABASE_URL=$([ -n "${SUPABASE_URL}" ] && echo SET || echo MISSING)"
           echo "ENV check: SUPABASE_SERVICE_ROLE_KEY/KEY=$([ -n "${SUPABASE_SERVICE_ROLE_KEY}" ] && echo SET || echo MISSING)"
           echo "ENV check: TMDB_API_KEY=$([ -n "${TMDB_API_KEY}" ] && echo SET || echo MISSING)"
+          echo "ENV check: TMDB_READ_ACCESS_TOKEN=$([ -n "${TMDB_READ_ACCESS_TOKEN}" ] && echo SET || echo MISSING)"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             cargo run --release --no-default-features --bin cinetracker-sync -- --dry-run
           else

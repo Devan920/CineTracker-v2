@@ -490,8 +490,6 @@ class XTrackerScraper(BaseScraper):
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
-                    "--single-process",
-                    "--no-zygote",
                 ],
             )
 

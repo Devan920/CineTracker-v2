@@ -9,14 +9,20 @@ from typing import Any
 from urllib.parse import urlparse
 
 import yaml
-from dotenv import load_dotenv
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = PROJECT_ROOT.parent
 
-# Load .env once if present so CLI and modules see consistent environment state.
-load_dotenv(PROJECT_ROOT / ".env", override=False)
+# Load local env files once if python-dotenv is installed (never overrides real process env).
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(PROJECT_ROOT / ".env", override=False)
+    load_dotenv(REPO_ROOT / ".env.github", override=False)
+except ImportError:
+    pass
 
 
 class ConfigurationError(ValueError):
@@ -79,6 +85,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_KEY"),
     )
     tmdb_api_key: str | None = Field(default=None, alias="TMDB_API_KEY")
+    tmdb_read_access_token: str | None = Field(default=None, alias="TMDB_READ_ACCESS_TOKEN")
 
     # Optional X (Twitter) Authenticated Cookies & Fallback Mirrors
     x_auth_token: str | None = Field(default=None, alias="X_AUTH_TOKEN")
@@ -131,6 +138,7 @@ class Settings(BaseSettings):
         "supabase_url",
         "supabase_key",
         "tmdb_api_key",
+        "tmdb_read_access_token",
         "x_auth_token",
         "x_ct0",
         "x_nitter_instances_raw",
@@ -219,8 +227,10 @@ class Settings(BaseSettings):
                     "SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_KEY) is missing or still set to placeholder value."
                 )
 
-        if require_tmdb and self._is_placeholder(self.tmdb_api_key):
-            errors.append("TMDB_API_KEY is missing or still set to placeholder value.")
+        if require_tmdb and self._is_placeholder(self.tmdb_read_access_token) and self._is_placeholder(self.tmdb_api_key):
+            errors.append(
+                "TMDB_READ_ACCESS_TOKEN or TMDB_API_KEY is missing or still set to placeholder value."
+            )
 
         if not self.sources_config_path.exists():
             errors.append(f"Missing sources configuration file: {self.sources_config_path}")
@@ -229,8 +239,10 @@ class Settings(BaseSettings):
             raise ConfigurationError("Invalid engine configuration:\n - " + "\n - ".join(errors))
 
     def has_valid_tmdb_key(self) -> bool:
-        """Return True if a non-placeholder TMDB API key is configured."""
-        return not self._is_placeholder(self.tmdb_api_key)
+        """Return True if a non-placeholder TMDB Bearer token or API key is configured."""
+        return not self._is_placeholder(self.tmdb_read_access_token) or not self._is_placeholder(
+            self.tmdb_api_key
+        )
 
     def ensure_runtime_directories(self) -> None:
         """Ensure cache and log directories exist before pipeline execution."""

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ChevronDown,
   Film,
   Home,
   RefreshCw,
@@ -10,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { BrandLogo } from "./components/BrandLogo";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { HighestGrossingMarquee } from "./components/HighestGrossingMarquee";
 import { MovieCard } from "./components/MovieCard";
 import { MovieDetailSheet } from "./components/MovieDetailSheet";
@@ -23,7 +25,11 @@ import {
   fullLanguageLabel,
   getLatestDayEntry,
   getMovieOccupancy,
+  isActiveRelease,
+  isFiniteNumber,
   LANGUAGE_CHIPS,
+  normalizeTitleKey,
+  parseDateMs,
   PRIMARY_LANGUAGE_CHIPS,
   SORT_OPTIONS,
   type SortOptionId,
@@ -72,7 +78,7 @@ const DEFAULT_SNAPSHOT: DashboardSnapshot = {
     supabase_read_configured: false,
     supabase_write_configured: false,
     supabase_host: null,
-    app_version: "1.0.5",
+    app_version: "1.0.6",
     platform: "browser_preview",
   },
   is_syncing: false,
@@ -89,9 +95,10 @@ export function App() {
   const [errorBanner, setErrorBanner] = useState<UiError | null>(null);
 
   const [selectedLang, setSelectedLang] = useState<string>("All");
-  const [sortBy, setSortBy] = useState<SortOptionId>("worldwide");
+  const [sortBy, setSortBy] = useState<SortOptionId>("latest");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
+  const [showArchive, setShowArchive] = useState(false);
 
   // OTA APK update state
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -352,17 +359,48 @@ export function App() {
     setPullDistance(0);
   };
 
-  // Defensive dedup by movie_slug before counting/filtering/sorting.
+  // Defensive dedup by movie_slug AND normalized (title, release_date, language) aliases
+  // so duplicate slugs like `dune` vs `dune-part-three` never clutter the feed.
   const uniqueMovies = useMemo<MovieRecord[]>(() => {
-    const map = new Map<string, MovieRecord>();
+    const bySlug = new Map<string, MovieRecord>();
     for (const m of snapshot.movies) {
       if (!m?.movie_slug) continue;
-      if (!map.has(m.movie_slug)) {
-        map.set(m.movie_slug, m);
+      if (!bySlug.has(m.movie_slug)) {
+        bySlug.set(m.movie_slug, m);
       }
     }
-    return Array.from(map.values());
+    const byAlias = new Map<string, MovieRecord>();
+    for (const m of bySlug.values()) {
+      const aliasKey = `${normalizeTitleKey(m.title)}|${m.release_date ?? ""}|${fullLanguageLabel(m.language).toLowerCase()}`;
+      const existing = byAlias.get(aliasKey);
+      if (!existing) {
+        byAlias.set(aliasKey, m);
+        continue;
+      }
+      const mScraped = parseDateMs(m.last_scraped_at ?? m.last_updated);
+      const exScraped = parseDateMs(existing.last_scraped_at ?? existing.last_updated);
+      const mLen = Array.isArray(m.daily_breakdown) ? m.daily_breakdown.length : 0;
+      const exLen = Array.isArray(existing.daily_breakdown) ? existing.daily_breakdown.length : 0;
+      const mWw = isFiniteNumber(m.worldwide_gross_cr) ? m.worldwide_gross_cr : 0;
+      const exWw = isFiniteNumber(existing.worldwide_gross_cr) ? existing.worldwide_gross_cr : 0;
+      const prefersNew =
+        mScraped > exScraped ||
+        (mScraped === exScraped && (mLen > exLen || (mLen === exLen && mWw > exWw)));
+      if (prefersNew) {
+        byAlias.set(aliasKey, m);
+      }
+    }
+    return Array.from(byAlias.values());
   }, [snapshot.movies]);
+
+  const newestScrapedMs = useMemo(
+    () =>
+      uniqueMovies.reduce(
+        (max, m) => Math.max(max, parseDateMs(m?.last_scraped_at ?? m?.last_updated)),
+        0
+      ),
+    [uniqueMovies]
+  );
 
   const languageCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -389,7 +427,18 @@ export function App() {
   const sortMovies = (list: MovieRecord[], mode: SortOptionId) => {
     const sorted = [...list];
     sorted.sort((a, b) => {
-      if (mode === "india_net") return (b.india_net_cr ?? -1) - (a.india_net_cr ?? -1);
+      if (mode === "latest") {
+        const aRel = parseDateMs(a.release_date);
+        const bRel = parseDateMs(b.release_date);
+        if (bRel !== aRel) return bRel - aRel;
+        const aScr = parseDateMs(a.last_scraped_at ?? a.last_updated);
+        const bScr = parseDateMs(b.last_scraped_at ?? b.last_updated);
+        if (bScr !== aScr) return bScr - aScr;
+      }
+      if (mode === "india_net") {
+        return (isFiniteNumber(b.india_net_cr) ? b.india_net_cr : -1) -
+          (isFiniteNumber(a.india_net_cr) ? a.india_net_cr : -1);
+      }
       if (mode === "latest_day") {
         const av = getLatestDayEntry(a)?.india_net_cr ?? -1;
         const bv = getLatestDayEntry(b)?.india_net_cr ?? -1;
@@ -402,20 +451,38 @@ export function App() {
       }
       const aw = a.worldwide_gross_cr ?? a.india_gross_cr ?? a.india_net_cr ?? 0;
       const bw = b.worldwide_gross_cr ?? b.india_gross_cr ?? b.india_net_cr ?? 0;
-      return bw - aw;
+      return (isFiniteNumber(bw) ? bw : 0) - (isFiniteNumber(aw) ? aw : 0);
     });
     return sorted;
   };
 
-  const homeMovies = useMemo(() => {
+  const homeFiltered = useMemo(() => {
     const list =
       selectedLang === "All"
         ? uniqueMovies
         : uniqueMovies.filter(
             (m) => fullLanguageLabel(m.language).toLowerCase() === selectedLang.toLowerCase()
           );
-    return sortMovies(list, "worldwide");
+    return sortMovies(list, "latest");
   }, [uniqueMovies, selectedLang]);
+
+  const { activeHomeMovies, archiveHomeMovies } = useMemo(() => {
+    const active: MovieRecord[] = [];
+    const archive: MovieRecord[] = [];
+    for (const m of homeFiltered) {
+      if (isActiveRelease(m, newestScrapedMs)) {
+        active.push(m);
+      } else {
+        archive.push(m);
+      }
+    }
+    if (active.length === 0 && archive.length > 0) {
+      return { activeHomeMovies: archive, archiveHomeMovies: [] as MovieRecord[] };
+    }
+    return { activeHomeMovies: active, archiveHomeMovies: archive };
+  }, [homeFiltered, newestScrapedMs]);
+
+  const homeMovies = activeHomeMovies;
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -427,7 +494,7 @@ export function App() {
         return false;
       }
       if (!q) return true;
-      return `${m.title} ${fullLanguageLabel(m.language)} ${m.verdict ?? ""} ${m.cast_summary ?? ""}`
+      return `${m.title ?? ""} ${fullLanguageLabel(m.language)} ${m.verdict ?? ""} ${m.cast_summary ?? ""}`
         .toLowerCase()
         .includes(q);
     });
@@ -669,6 +736,14 @@ export function App() {
               />
             ) : (
               <div className="space-y-3">
+                <div className="flex items-center justify-between px-0.5">
+                  <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-[#F4F4F5]">
+                    Now Playing &amp; Latest
+                  </h2>
+                  <span className="text-[11px] font-medium text-[#A1A1AA] tabular-nums">
+                    {homeMovies.length} active
+                  </span>
+                </div>
                 {homeMovies.map((movie) => (
                   <MovieCard
                     key={movie.movie_slug}
@@ -676,6 +751,38 @@ export function App() {
                     onSelect={(m) => setSelectedSlug(m.movie_slug)}
                   />
                 ))}
+
+                {archiveHomeMovies.length > 0 && (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowArchive((prev) => !prev)}
+                      aria-expanded={showArchive}
+                      className="liquid-glass-card flex w-full items-center justify-between rounded-2xl px-4 py-3 text-left transition hover:border-white/[0.15]"
+                    >
+                      <span className="text-[12px] font-semibold text-[#A1A1AA]">
+                        Earlier / Archive ({archiveHomeMovies.length})
+                      </span>
+                      <ChevronDown
+                        className={`h-4 w-4 text-[#A1A1AA] transition-transform duration-200 ${
+                          showArchive ? "rotate-180" : ""
+                        }`}
+                      />
+                    </button>
+                    {showArchive && (
+                      <div className="mt-3 space-y-3">
+                        {archiveHomeMovies.map((movie) => (
+                          <MovieCard
+                            key={movie.movie_slug}
+                            movie={movie}
+                            onSelect={(m) => setSelectedSlug(m.movie_slug)}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <p className="pt-1 text-center text-[11px] text-zinc-500">
                   Pull down to refresh · Tap any movie for day-by-day numbers
                 </p>
@@ -845,8 +952,14 @@ export function App() {
         </div>
       </nav>
 
-      {/* Movie Detail Bottom Sheet */}
-      <MovieDetailSheet movie={selectedMovie} onClose={() => setSelectedSlug(null)} />
+      {/* Movie Detail Bottom Sheet guarded by ErrorBoundary */}
+      <ErrorBoundary
+        resetKey={selectedSlug ?? "closed"}
+        fallbackTitle="Could not open movie details"
+        onClose={() => setSelectedSlug(null)}
+      >
+        <MovieDetailSheet movie={selectedMovie} onClose={() => setSelectedSlug(null)} />
+      </ErrorBoundary>
 
       {/* OTA APK Update Modal */}
       <UpdateModal

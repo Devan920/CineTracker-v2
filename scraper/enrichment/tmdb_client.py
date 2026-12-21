@@ -155,6 +155,7 @@ class TMDBClient:
         self,
         *,
         api_key: str | None = None,
+        read_access_token: str | None = None,
         cache_path: Path | None = None,
         settings: Settings | None = None,
         http_client: httpx.Client | None = None,
@@ -165,6 +166,14 @@ class TMDBClient:
         self.api_key = api_key if api_key is not None else self.settings.tmdb_api_key
         if self.settings._is_placeholder(self.api_key):
             self.api_key = None
+        self.read_access_token = (
+            read_access_token
+            if read_access_token is not None
+            else self.settings.tmdb_read_access_token
+        )
+        if self.settings._is_placeholder(self.read_access_token):
+            self.read_access_token = None
+        self._bearer_rejected = False
 
         self.cache_path = cache_path or self.settings.tmdb_cache_path
         self.matcher = TitleMatcher(threshold=74.0)
@@ -282,8 +291,22 @@ class TMDBClient:
         reraise=True,
     )
     def _tmdb_get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
-        merged = {"api_key": self.api_key, **params}
-        response = self._client.get(path, params=merged)
+        # Prefer TMDB v4 Bearer token header; fall back to v3 api_key on absence or HTTP 401.
+        use_bearer = bool(self.read_access_token and not self._bearer_rejected)
+        headers: dict[str, str] | None = (
+            {"Authorization": f"Bearer {self.read_access_token}"} if use_bearer else None
+        )
+        merged = dict(params)
+        if not use_bearer and self.api_key:
+            merged["api_key"] = self.api_key
+        response = self._client.get(path, params=merged, headers=headers)
+        if use_bearer and response.status_code == 401 and self.api_key:
+            logger.warning(
+                "TMDB v4 Bearer token returned HTTP 401 on %s — falling back to TMDB_API_KEY",
+                path,
+            )
+            self._bearer_rejected = True
+            response = self._client.get(path, params={"api_key": self.api_key, **params})
         if response.status_code in {429, 500, 502, 503, 504}:
             logger.warning(
                 "TMDB transient HTTP %d on %s — retrying",
@@ -377,10 +400,10 @@ class TMDBClient:
                 False,
             )
 
-        if not self.api_key:
+        if not self.read_access_token and not self.api_key:
             if not self._warned_no_key:
                 logger.warning(
-                    "TMDB_API_KEY not configured; skipping live TMDB API lookups (cache-only mode)."
+                    "Neither TMDB_READ_ACCESS_TOKEN nor TMDB_API_KEY configured; skipping live TMDB API lookups (cache-only mode)."
                 )
                 self._warned_no_key = True
             return None, False, False

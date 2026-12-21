@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { TrendingUp } from "lucide-react";
-import { formatCrores } from "../formatters";
+import { formatCrores, isActiveRelease, isFiniteNumber, parseDateMs } from "../formatters";
 import type { MovieRecord } from "../types";
 
 interface HighestGrossingMarqueeProps {
@@ -12,7 +12,20 @@ export function HighestGrossingMarquee({ movies, onSelect }: HighestGrossingMarq
   const [paused, setPaused] = useState(false);
 
   const topMovies = useMemo(() => {
-    return [...movies]
+    const newestScrapedMs = movies.reduce(
+      (max, m) => Math.max(max, parseDateMs(m?.last_scraped_at ?? m?.last_updated)),
+      0
+    );
+    const active = movies.filter((m) => isActiveRelease(m, newestScrapedMs));
+    const pool = active.length > 0 ? active : movies;
+    return [...pool]
+      .filter((m) => {
+        const ww = m?.worldwide_gross_cr ?? m?.india_gross_cr ?? m?.india_net_cr;
+        if (!isFiniteNumber(ww) || ww <= 0) return false;
+        // Skip corrupt un-dated mega-outliers (e.g. raw ticket count misparsed as Cr).
+        if (!m.release_date && ww > 10000) return false;
+        return true;
+      })
       .sort((a, b) => {
         const aw = a.worldwide_gross_cr ?? a.india_gross_cr ?? a.india_net_cr ?? 0;
         const bw = b.worldwide_gross_cr ?? b.india_gross_cr ?? b.india_net_cr ?? 0;

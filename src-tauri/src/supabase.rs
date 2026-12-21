@@ -183,7 +183,7 @@ impl SupabaseClient {
                         ("select", cols.as_str()),
                         (
                             "order",
-                            "worldwide_gross_cr.desc.nullslast,india_net_cr.desc",
+                            "last_scraped_at.desc.nullslast,release_date.desc.nullslast,worldwide_gross_cr.desc.nullslast",
                         ),
                         ("limit", &limit.to_string()),
                     ])
@@ -270,7 +270,10 @@ impl SupabaseClient {
                 .header(PRAGMA, "no-cache")
                 .query(&[
                     ("select", OTT_PUBLIC_COLUMNS),
-                    ("order", "expected_release_date.desc.nullslast,title.asc"),
+                    (
+                        "order",
+                        "expected_release_date.desc.nullslast,last_updated.desc.nullslast,title.asc",
+                    ),
                     ("limit", &limit.to_string()),
                 ])
                 .send()

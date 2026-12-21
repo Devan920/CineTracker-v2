@@ -103,7 +103,7 @@ export async function fetchPreviewSupabaseMovies(): Promise<MovieRecord[] | null
 
   const baseCols =
     "id,movie_slug,title,language,original_language,release_date,tmdb_id,poster_url,backdrop_url,trailer_youtube_id,trailer_url,cast_summary,budget_cr,india_net_cr,india_gross_cr,overseas_cr,worldwide_gross_cr,verdict,day_count,daily_breakdown,primary_source,variance_flag,manual_override,last_scraped_at,last_updated,last_updated_ist";
-  const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/movies?select=${baseCols}&order=worldwide_gross_cr.desc.nullslast,india_net_cr.desc&limit=120`;
+  const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/movies?select=${baseCols}&order=last_scraped_at.desc.nullslast,release_date.desc.nullslast,worldwide_gross_cr.desc.nullslast&limit=250`;
 
   let lastErr: unknown;
   for (let attempt = 0; attempt <= 2; attempt++) {
@@ -150,7 +150,7 @@ export async function fetchPreviewOttReleases(): Promise<OttRelease[]> {
 
   const cols =
     "id,slug,title,platform,expected_release_date,language,genre,poster_url,tmdb_id,trailer_url,trailer_youtube_id,last_updated";
-  const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/ott_releases?select=${cols}&order=expected_release_date.desc.nullslast,title.asc&limit=24`;
+  const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/ott_releases?select=${cols}&order=expected_release_date.desc.nullslast,last_updated.desc.nullslast,title.asc&limit=24`;
   try {
     const resp = await fetch(endpoint, {
       method: "GET",

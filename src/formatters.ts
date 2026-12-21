@@ -32,14 +32,61 @@ export const REFRESH_INTERVAL_OPTIONS = [
   { label: "60m", minutes: 60 },
 ] as const;
 
-export type SortOptionId = "worldwide" | "india_net" | "latest_day" | "occupancy";
+export type SortOptionId = "latest" | "worldwide" | "india_net" | "latest_day" | "occupancy";
 
 export const SORT_OPTIONS: readonly { id: SortOptionId; label: string }[] = [
+  { id: "latest", label: "Latest" },
   { id: "worldwide", label: "Worldwide" },
   { id: "india_net", label: "India Net" },
   { id: "latest_day", label: "Latest Day" },
   { id: "occupancy", label: "Occupancy" },
 ] as const;
+
+export function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Safely parses `YYYY-MM-DD` (UTC midnight) and full ISO-8601 timestamps into epoch ms.
+ * Returns `0` for null, undefined, or malformed strings (never `NaN`).
+ */
+export function parseDateMs(raw: string | null | undefined): number {
+  if (typeof raw !== "string") return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T00:00:00Z` : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function formatShowsCount(value: number | null | undefined): string {
+  if (!isFiniteNumber(value) || value < 0) return "—";
+  return Math.round(value).toLocaleString("en-IN");
+}
+
+export function normalizeTitleKey(title: string | null | undefined): string {
+  if (typeof title !== "string") return "";
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Returns true for currently playing / recently synced releases so the Home feed
+ * prioritizes live theatrical titles instead of stale archive rows.
+ */
+export function isActiveRelease(movie: MovieRecord, newestScrapedMs: number): boolean {
+  const scrapedMs = parseDateMs(movie?.last_scraped_at ?? movie?.last_updated);
+  const releaseMs = parseDateMs(movie?.release_date);
+  const refMs = newestScrapedMs > 0 ? newestScrapedMs : Date.now();
+  const fiveDaysMs = 5 * 24 * 60 * 60 * 1000;
+  const sixtyDaysMs = 60 * 24 * 60 * 60 * 1000;
+  if (scrapedMs > 0 && refMs - scrapedMs <= fiveDaysMs) return true;
+  if (releaseMs > 0 && refMs - releaseMs <= sixtyDaysMs) return true;
+  return false;
+}
 
 export function fullLanguageLabel(lang: string | null | undefined): string {
   const cleaned = (lang ?? "").trim();
@@ -96,7 +143,7 @@ export function formatCrores(
   value: number | null | undefined,
   options: { compact?: boolean; includeSymbol?: boolean } = {}
 ): string {
-  if (value === null || value === undefined || !Number.isFinite(value) || value < 0) {
+  if (!isFiniteNumber(value) || value < 0) {
     return "—";
   }
   const { compact = false, includeSymbol = true } = options;
@@ -118,10 +165,9 @@ export function formatBytesMb(bytes: number | null | undefined): string {
 }
 
 export function formatRelativeTime(iso: string | null | undefined): string {
-  if (!iso) return "Never";
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return "Unknown";
-  const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+  const ms = parseDateMs(iso);
+  if (ms <= 0) return iso ? "Unknown" : "Never";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (diffSec < 15) return "just now";
   if (diffSec < 60) return `${diffSec}s ago`;
   const diffMin = Math.floor(diffSec / 60);
@@ -146,24 +192,17 @@ export function dedupeAndSortBreakdown(
   const byDay = new Map<number, DailyCollectionEntry>();
 
   for (const entry of entries) {
-    if (!entry || !Number.isFinite(entry.day) || entry.day < 0) continue;
-    const net = Number.isFinite(entry.india_net_cr) ? Math.max(0, entry.india_net_cr) : 0;
+    if (!entry || typeof entry !== "object") continue;
+    if (!isFiniteNumber(entry.day) || entry.day < 0) continue;
+    const net = isFiniteNumber(entry.india_net_cr) ? Math.max(0, entry.india_net_cr) : 0;
     const normalized: DailyCollectionEntry = {
       day: entry.day,
-      date: entry.date ?? null,
+      date: typeof entry.date === "string" && entry.date.trim() ? entry.date.trim() : null,
       india_net_cr: net,
-      change_pct:
-        entry.change_pct !== null && entry.change_pct !== undefined && Number.isFinite(entry.change_pct)
-          ? entry.change_pct
-          : null,
-      shows:
-        entry.shows !== null && entry.shows !== undefined && Number.isFinite(entry.shows)
-          ? entry.shows
-          : null,
+      change_pct: isFiniteNumber(entry.change_pct) ? entry.change_pct : null,
+      shows: isFiniteNumber(entry.shows) && entry.shows >= 0 ? entry.shows : null,
       occupancy_pct:
-        entry.occupancy_pct !== null &&
-        entry.occupancy_pct !== undefined &&
-        Number.isFinite(entry.occupancy_pct) &&
+        isFiniteNumber(entry.occupancy_pct) &&
         entry.occupancy_pct >= 0 &&
         entry.occupancy_pct <= 100
           ? entry.occupancy_pct
@@ -202,14 +241,14 @@ export function getLatestDayEntry(movie: MovieRecord): DailyCollectionEntry | nu
 }
 
 export function getMovieRunDay(movie: MovieRecord, latestDay?: DailyCollectionEntry | null): number {
-  const safeDayCount = Number.isFinite(movie.day_count) && movie.day_count > 0 ? movie.day_count : 0;
-  const entryDay = latestDay?.day && latestDay.day > 0 ? latestDay.day : 0;
+  const safeDayCount = isFiniteNumber(movie?.day_count) && movie.day_count > 0 ? movie.day_count : 0;
+  const entryDay = isFiniteNumber(latestDay?.day) && latestDay.day > 0 ? latestDay.day : 0;
   return Math.max(safeDayCount, entryDay);
 }
 
 export function getMovieOccupancy(movie: MovieRecord, latestDay?: DailyCollectionEntry | null): number | null {
-  const candidate = movie.latest_occupancy_pct ?? latestDay?.occupancy_pct ?? null;
-  if (candidate === null || !Number.isFinite(candidate) || candidate < 0 || candidate > 100) {
+  const candidate = movie?.latest_occupancy_pct ?? latestDay?.occupancy_pct ?? null;
+  if (!isFiniteNumber(candidate) || candidate < 0 || candidate > 100) {
     return null;
   }
   return candidate;
@@ -290,7 +329,8 @@ export function getVerdictBadge(verdict: string | null | undefined): {
   };
 }
 
-export function getInitials(title: string): string {
+export function getInitials(title: string | null | undefined): string {
+  if (typeof title !== "string") return "CT";
   const words = title.trim().split(/\s+/).filter(Boolean);
   if (!words.length) return "CT";
   if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
@@ -300,6 +340,10 @@ export function getInitials(title: string): string {
 const BARE_YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const YT_URL_ID_RE =
   /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?.*?v=|embed\/|live\/))([A-Za-z0-9_-]{11})/i;
+
+export function isValidYoutubeId(raw: unknown): raw is string {
+  return typeof raw === "string" && BARE_YT_ID_RE.test(raw.trim());
+}
 
 const BLOCKED_TRAILER_RE =
   /\b(?:sacnilk|box\s*office|boxoffice|collection|review|reaction|breakdown|explained|prediction|roast|spoof|parody|fan[\s\-]*made|fan[\s\-]*edit|status\s*edit|whatsapp\s*status|jukebox|shorts)\b|@sacnilk|\/shorts\/|#shorts/i;
@@ -323,23 +367,28 @@ export function isBlockedTrailerText(text: string | null | undefined): boolean {
 }
 
 export function extractYoutubeVideoId(raw: string | null | undefined): string | null {
-  const trimmed = (raw ?? "").trim();
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
   if (!trimmed || isBlockedTrailerText(trimmed)) return null;
   if (BARE_YT_ID_RE.test(trimmed)) return trimmed;
   const match = YT_URL_ID_RE.exec(trimmed);
-  return match ? match[1] : null;
+  return match && BARE_YT_ID_RE.test(match[1]) ? match[1] : null;
 }
 
 export function extractReleaseYear(releaseDate: string | null | undefined): string | null {
-  const match = /\b(19|20)\d{2}\b/.exec((releaseDate ?? "").trim());
+  if (typeof releaseDate !== "string") return null;
+  const match = /\b(19|20)\d{2}\b/.exec(releaseDate.trim());
   return match ? match[0] : null;
 }
 
 export function buildTrailerSearchUrl(
-  title: string,
+  title: string | null | undefined,
   releaseDate?: string | null
 ): string {
-  const cleanTitle = title.trim().replace(/\s+/g, " ");
+  const cleanTitle = typeof title === "string" ? title.trim().replace(/\s+/g, " ") : "";
+  if (!cleanTitle) {
+    return "https://www.youtube.com/results?search_query=official+movie+trailer+-sacnilk+-shorts";
+  }
   const year = extractReleaseYear(releaseDate);
   const query = year
     ? `${cleanTitle} ${year} official trailer -sacnilk -collection -boxoffice -review -reaction -shorts`
@@ -349,19 +398,20 @@ export function buildTrailerSearchUrl(
 
 export function resolveTrailer(movie: MovieRecord): TrailerInfo {
   const safeStoredUrl =
-    movie.trailer_url && !isBlockedTrailerText(movie.trailer_url)
+    typeof movie?.trailer_url === "string" && !isBlockedTrailerText(movie.trailer_url)
       ? sanitizeHttpsUrl(movie.trailer_url)
       : null;
 
-  const youtubeId =
-    extractYoutubeVideoId(movie.trailer_youtube_id) ?? extractYoutubeVideoId(safeStoredUrl);
-  const searchUrl = buildTrailerSearchUrl(movie.title, movie.release_date);
+  const candidateId =
+    extractYoutubeVideoId(movie?.trailer_youtube_id) ?? extractYoutubeVideoId(safeStoredUrl);
+  const youtubeId = isValidYoutubeId(candidateId) ? candidateId.trim() : null;
+  const searchUrl = buildTrailerSearchUrl(movie?.title, movie?.release_date);
 
   if (youtubeId) {
     return {
       youtube_id: youtubeId,
       watch_url: `https://www.youtube.com/watch?v=${youtubeId}`,
-      embed_url: `https://www.youtube-nocookie.com/embed/${youtubeId}?autoplay=1&rel=0&modestbranding=1&playsinline=1`,
+      embed_url: `https://www.youtube-nocookie.com/embed/${youtubeId}?rel=0&modestbranding=1&playsinline=1`,
       thumbnail_url: `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`,
       search_url: searchUrl,
       is_direct: true,

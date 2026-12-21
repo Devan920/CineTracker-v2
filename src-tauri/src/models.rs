@@ -257,9 +257,15 @@ pub struct OttRelease {
     pub last_updated: Option<String>,
 }
 
+/// Bump whenever cache structure or default ordering semantics change so stale
+/// snapshots from older app versions never mask fresh Supabase data.
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
+
 /// Persisted offline-first snapshot stored inside Android app data directory.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalCacheSnapshot {
+    #[serde(default)]
+    pub schema_version: u32,
     #[serde(default, deserialize_with = "null_to_default")]
     pub movies: Vec<MovieRecord>,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -354,5 +360,31 @@ mod tests {
         assert!(rec.source_urls.is_empty());
         assert!(!rec.variance_flag);
         assert!(!rec.manual_override);
+    }
+
+    #[test]
+    fn deserializes_all_nullable_new_columns_safely() {
+        let raw = r#"{
+            "movie_slug": "null-edge-film",
+            "title": "Null Edge Film",
+            "language": "Tamil",
+            "release_date": null,
+            "trailer_youtube_id": null,
+            "trailer_url": null,
+            "latest_occupancy_pct": null,
+            "latest_shows": null,
+            "last_updated": null,
+            "last_updated_ist": null,
+            "india_net_cr": 0,
+            "day_count": 0,
+            "daily_breakdown": [],
+            "last_scraped_at": "2026-12-21T08:00:00Z"
+        }"#;
+        let rec: MovieRecord = serde_json::from_str(raw).expect("all-null fields must deserialize");
+        assert!(rec.trailer_youtube_id.is_none());
+        assert!(rec.latest_occupancy_pct.is_none());
+        assert!(rec.latest_shows.is_none());
+        assert!(rec.last_updated_ist.is_none());
+        assert!(rec.daily_breakdown.is_empty());
     }
 }
