@@ -150,7 +150,7 @@ export async function fetchPreviewOttReleases(): Promise<OttRelease[]> {
 
   const cols =
     "id,slug,title,platform,expected_release_date,language,genre,poster_url,tmdb_id,trailer_url,trailer_youtube_id,last_updated";
-  const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/ott_releases?select=${cols}&order=expected_release_date.desc.nullslast,last_updated.desc.nullslast,title.asc&limit=24`;
+  const endpoint = `${url.replace(/\/+$/, "")}/rest/v1/ott_releases?select=${cols}&order=expected_release_date.desc.nullslast,last_updated.desc.nullslast,title.asc&limit=30`;
   try {
     const resp = await fetch(endpoint, {
       method: "GET",

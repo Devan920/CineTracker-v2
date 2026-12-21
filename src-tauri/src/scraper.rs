@@ -7,15 +7,17 @@ use chrono::{Datelike, NaiveDate, Utc};
 use futures::stream::{self, StreamExt};
 use regex::Regex;
 use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, PRAGMA, USER_AGENT,
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, PRAGMA, REFERER, RETRY_AFTER,
+    USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
 use scraper::{ElementRef, Html, Selector};
+use serde_json::Value;
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{DailyCollectionEntry, MovieRecord};
+use crate::models::{DailyCollectionEntry, MovieRecord, OttRelease};
 use crate::normalizer::{
     build_youtube_watch_url, canonical_slug, collapse_ws, extract_youtube_video_id,
     humanize_movie_slug, is_blocked_trailer_text, normalize_verdict, now_utc_and_ist,
@@ -28,10 +30,10 @@ pub const SACNILK_BASE_URL: &str = "https://www.sacnilk.com";
 
 /// Realistic mobile + desktop browser User-Agent rotation pool.
 const USER_AGENT_POOL: &[&str] = &[
-    "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
-    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.108 Mobile Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0",
 ];
 
 // --- Compiled CSS Selectors ---
@@ -76,6 +78,11 @@ static SEL_YOUTUBE_EMBED: LazyLock<Selector> = LazyLock::new(|| {
     .unwrap()
 });
 static SEL_TITLE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
+static SEL_OTT_CARD: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("a[href*='/movie/'][data-platforms]").unwrap());
+static SEL_IMG: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img").unwrap());
+static SEL_LD_JSON: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("script[type='application/ld+json']").unwrap());
 
 // --- Compiled Regexes (RE2-compatible, no lookarounds) ---
 static LANG_META_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -236,6 +243,10 @@ impl SacnilkScraper {
         );
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+        headers.insert(
+            REFERER,
+            HeaderValue::from_static("https://www.sacnilk.com/"),
+        );
         headers.insert("upgrade-insecure-requests", HeaderValue::from_static("1"));
 
         let client = build_http_client(
@@ -373,6 +384,8 @@ impl SacnilkScraper {
 
     async fn fetch_html(&self, url: &str, cancel: &AtomicBool) -> AppResult<String> {
         let mut last_err: Option<AppError> = None;
+        let mut next_wait_override: Option<Duration> = None;
+        let mut last_status_429 = false;
 
         for attempt in 0..=self.max_retries {
             if cancel.load(Ordering::Relaxed) {
@@ -380,10 +393,15 @@ impl SacnilkScraper {
             }
 
             if attempt > 0 {
-                // Exponential backoff with small deterministic spread to avoid burst retries.
-                let base_ms = 650_u64.saturating_mul(1_u64 << (attempt - 1).min(4));
-                let jitter_ms = (url.len() as u64 * 37) % 240;
-                tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
+                let wait = next_wait_override.take().unwrap_or_else(|| {
+                    let base = if last_status_429 { 1800_u64 } else { 750_u64 };
+                    let exp = base
+                        .saturating_mul(1_u64 << (attempt - 1).min(4))
+                        .min(12_000);
+                    let jitter_ms = (url.len() as u64 * 47 + attempt as u64 * 131) % 380;
+                    Duration::from_millis(exp + jitter_ms)
+                });
+                tokio::time::sleep(wait).await;
             }
 
             self.wait_rate_limit().await;
@@ -396,6 +414,7 @@ impl SacnilkScraper {
                         match resp.text().await {
                             Ok(body) => return Ok(body),
                             Err(e) => {
+                                last_status_429 = false;
                                 last_err = Some(AppError::Http(e));
                                 continue;
                             }
@@ -404,6 +423,13 @@ impl SacnilkScraper {
 
                     // Do not retry non-transient 4xx errors other than 429 Too Many Requests.
                     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                        last_status_429 = status == StatusCode::TOO_MANY_REQUESTS;
+                        next_wait_override = resp
+                            .headers()
+                            .get(RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .map(|secs| Duration::from_secs(secs.clamp(1, 15)));
                         last_err = Some(AppError::Scraper(format!(
                             "HTTP {} while fetching {}",
                             status.as_u16(),
@@ -419,12 +445,45 @@ impl SacnilkScraper {
                     )));
                 }
                 Err(e) => {
+                    last_status_429 = false;
                     last_err = Some(AppError::Http(e));
                 }
             }
         }
 
         Err(last_err.unwrap_or_else(|| AppError::Scraper(format!("Failed to fetch {url}"))))
+    }
+
+    /// Scrapes live upcoming and recent Indian OTT movie releases directly from Sacnilk.
+    pub async fn scrape_ott_releases(&self) -> Vec<OttRelease> {
+        let cancel = AtomicBool::new(false);
+        let urls = [
+            format!("{SACNILK_BASE_URL}/ott-movie-releases?type=upcoming"),
+            format!("{SACNILK_BASE_URL}/ott-movie-releases"),
+        ];
+        let (now_utc, _) = now_utc_and_ist();
+        let mut by_slug: HashMap<String, OttRelease> = HashMap::new();
+
+        for url in urls {
+            match self.fetch_html(&url, &cancel).await {
+                Ok(html) => {
+                    for item in parse_ott_releases_html(&html, &now_utc) {
+                        by_slug.entry(item.slug.clone()).or_insert(item);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Sacnilk OTT feed skipped for {url}: {err}");
+                }
+            }
+        }
+
+        let mut items: Vec<OttRelease> = by_slug.into_values().collect();
+        items.sort_by(|a, b| {
+            let ad = a.expected_release_date.as_deref().unwrap_or("");
+            let bd = b.expected_release_date.as_deref().unwrap_or("");
+            bd.cmp(ad).then_with(|| a.title.cmp(&b.title))
+        });
+        items
     }
 
     /// Run a complete async Sacnilk scrape across configured languages and enrich top live releases.
@@ -2092,4 +2151,252 @@ mod tests {
         let doc2 = Html::parse_document(only_sacnilk);
         assert_eq!(extract_trailer_from_html(&doc2), (None, None));
     }
+
+    #[test]
+    fn parses_sacnilk_ott_release_cards_cleanly() {
+        let html = r#"<html><head>
+          <script type="application/ld+json">
+          {"@context":"https://schema.org","@graph":[
+            {"@type":"Movie","name":"Ramayana","url":"https://www.sacnilk.com/movie/ramayana_part_1_2026","datePublished":"2026-12-17","genre":["Entertainment","Historical","Drama"]}
+          ]}
+          </script>
+        </head><body>
+          <a href="/movie/ramayana_part_1_2026" data-platforms="JioHotstar" data-languages="Hindi, Kannada, Malayalam, Tamil, Telugu">
+            <img src="https://cdn.sacnilk.com/image/movie/2026/9986.jpg?v=211" alt="Ramayana">
+            <div>Dec 17, 2026</div>
+            <div>Ramayana</div>
+          </a>
+          <a href="/movie/Killer_2026" data-platforms="Amazon Prime Video" data-languages="Tamil, Telugu">
+            <img src="https://cdn.sacnilk.com/image/placeholder/poster-v1.jpg" alt="Killer">
+            <div>Dec 18, 2026</div>
+          </a>
+          <a href="/movie/Aaram_2026" data-platforms="Sonyliv" data-languages="Malayalam">
+            <img src="https://cdn.sacnilk.com/image/movie/2026/14217.jpg" alt="Aaram">
+            <div>Dec 11, 2026</div>
+          </a>
+          <a href="/movie/Missing_Meghana_2026" data-platforms="aha" data-languages="Telugu">
+            <img src="https://cdn.sacnilk.com/image/movie/2026/14179.jpg" alt="Missing Meghana">
+            <div>Dec 11, 2026</div>
+          </a>
+          <a href="/movie/Ayogya_2_2026" data-platforms="Zee5" data-languages="Kannada">
+            <img src="https://cdn.sacnilk.com/image/movie/2026/14016.jpg" alt="Ayogya 2">
+            <div>Dec 18, 2026</div>
+          </a>
+        </body></html>"#;
+
+        let items = parse_ott_releases_html(html, "2026-12-21T14:00:00Z");
+        assert_eq!(items.len(), 5);
+        let ram = items.iter().find(|x| x.title == "Ramayana").unwrap();
+        assert_eq!(ram.platform, "JioHotstar");
+        assert_eq!(ram.expected_release_date.as_deref(), Some("2026-12-17"));
+        assert_eq!(ram.language.as_deref(), Some("Pan-India"));
+        assert_eq!(ram.genre.as_deref(), Some("Historical"));
+        let killer = items.iter().find(|x| x.title == "Killer").unwrap();
+        assert_eq!(killer.platform, "Prime Video");
+        assert!(killer.poster_url.is_none()); // placeholder image rejected
+        assert_eq!(
+            items.iter().find(|x| x.title == "Aaram").unwrap().platform,
+            "SonyLIV"
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|x| x.title == "Missing Meghana")
+                .unwrap()
+                .platform,
+            "Aha"
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|x| x.title == "Ayogya 2")
+                .unwrap()
+                .platform,
+            "ZEE5"
+        );
+    }
+}
+
+fn normalize_ott_platform_label(raw: &str) -> String {
+    let parts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| match p.to_lowercase().as_str() {
+            "amazon prime video" | "prime video" => "Prime Video".to_string(),
+            "disney plus hotstar" | "disney+ hotstar" | "hotstar" | "jiohotstar" => {
+                "JioHotstar".to_string()
+            }
+            "jio cinema" | "jiocinema" => "JioCinema".to_string(),
+            "sonyliv" | "sony liv" => "SonyLIV".to_string(),
+            "zee5" => "ZEE5".to_string(),
+            "aha" => "Aha".to_string(),
+            "netflix" => "Netflix".to_string(),
+            "manoramamax" => "ManoramaMAX".to_string(),
+            "sun nxt" | "sunnxt" => "Sun NXT".to_string(),
+            "kableone" | "kable one" => "KableOne".to_string(),
+            other => title_case(other),
+        })
+        .collect();
+    if parts.is_empty() {
+        "OTT".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn summarize_ott_languages(raw: &str) -> Option<String> {
+    let langs: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if langs.is_empty() {
+        None
+    } else if langs.len() >= 4 {
+        Some("Pan-India".to_string())
+    } else {
+        Some(langs[0].to_string())
+    }
+}
+
+fn extract_ott_ld_json_map(doc: &Html) -> HashMap<String, (Option<String>, Option<String>)> {
+    let mut out: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let walk = |node: &Value, map: &mut HashMap<String, (Option<String>, Option<String>)>| {
+        let is_movie = node
+            .get("@type")
+            .and_then(Value::as_str)
+            .map(|t| t.eq_ignore_ascii_case("Movie"))
+            .unwrap_or(false);
+        if !is_movie {
+            return;
+        }
+        let date_pub = node
+            .get("datePublished")
+            .and_then(Value::as_str)
+            .and_then(|d| parse_date_flexible(d, None));
+        let genre = node.get("genre").and_then(Value::as_array).and_then(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|g| {
+                    let low = g.to_lowercase();
+                    !low.is_empty()
+                        && low != "entertainment"
+                        && !low.ends_with("cinema")
+                        && low != "bollywood"
+                        && low != "hollywood"
+                        && low != "tollywood"
+                        && low != "kollywood"
+                        && low != "mollywood"
+                        && low != "sandalwood"
+                })
+                .map(String::from)
+        });
+        if let Some(url) = node.get("url").and_then(Value::as_str) {
+            map.insert(url.trim().to_lowercase(), (date_pub.clone(), genre.clone()));
+        }
+        if let Some(name) = node.get("name").and_then(Value::as_str) {
+            map.insert(name.trim().to_lowercase(), (date_pub, genre));
+        }
+    };
+
+    for script in doc.select(&SEL_LD_JSON) {
+        let raw = script.text().collect::<String>();
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(graph) = parsed.get("@graph").and_then(Value::as_array) {
+            for item in graph {
+                walk(item, &mut out);
+            }
+        } else if let Some(arr) = parsed.as_array() {
+            for item in arr {
+                walk(item, &mut out);
+            }
+        } else {
+            walk(&parsed, &mut out);
+        }
+    }
+    out
+}
+
+/// Parses Sacnilk `/ott-movie-releases` HTML cards into normalized `OttRelease` records.
+pub fn parse_ott_releases_html(html: &str, now_utc: &str) -> Vec<OttRelease> {
+    if html.trim().is_empty() {
+        return Vec::new();
+    }
+    let doc = Html::parse_document(html);
+    let ld_map = extract_ott_ld_json_map(&doc);
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    let mut items: Vec<OttRelease> = Vec::new();
+
+    for card in doc.select(&SEL_OTT_CARD) {
+        let Some(href) = card.value().attr("href").map(str::trim) else {
+            continue;
+        };
+        let plat_raw = card.value().attr("data-platforms").unwrap_or("").trim();
+        let lang_raw = card.value().attr("data-languages").unwrap_or("").trim();
+
+        let img = card.select(&SEL_IMG).next();
+        let title_from_alt = img
+            .and_then(|el| el.value().attr("alt"))
+            .map(collapse_ws)
+            .filter(|s| !s.is_empty());
+        let title = title_from_alt.unwrap_or_else(|| {
+            let raw_slug = href.rsplit('/').next().unwrap_or("").trim_end_matches('/');
+            humanize_movie_slug(raw_slug)
+        });
+        if title.is_empty() {
+            continue;
+        }
+
+        let poster_url = img
+            .and_then(|el| {
+                el.value()
+                    .attr("src")
+                    .or_else(|| el.value().attr("data-src"))
+            })
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://") && !u.to_lowercase().contains("placeholder"))
+            .map(String::from);
+
+        let full_url_key = if href.starts_with("http") {
+            href.to_lowercase()
+        } else {
+            format!("{SACNILK_BASE_URL}{href}").to_lowercase()
+        };
+        let ld_info = ld_map
+            .get(&full_url_key)
+            .or_else(|| ld_map.get(&title.to_lowercase()));
+
+        let text = collapse_ws(&card.text().collect::<Vec<_>>().join(" "));
+        let expected_release_date = RECENT_DATE_RE
+            .find(&text)
+            .and_then(|m| parse_date_flexible(m.as_str(), None))
+            .or_else(|| ld_info.and_then(|(d, _)| d.clone()));
+        let genre = ld_info.and_then(|(_, g)| g.clone());
+        let language = summarize_ott_languages(lang_raw);
+        let slug = canonical_slug(&title, language.as_deref(), true);
+        if !seen_slugs.insert(slug.clone()) {
+            continue;
+        }
+
+        items.push(OttRelease {
+            id: None,
+            slug,
+            title,
+            platform: normalize_ott_platform_label(plat_raw),
+            expected_release_date,
+            language,
+            genre,
+            poster_url,
+            tmdb_id: None,
+            trailer_url: None,
+            trailer_youtube_id: None,
+            last_updated: Some(now_utc.to_string()),
+        });
+    }
+
+    items
 }

@@ -42,6 +42,7 @@ import {
   fetchPreviewSupabaseMovies,
   getBoxOfficeData,
   getLastUpdated,
+  getOttReleases,
   isTauriRuntime,
   normalizeUiError,
   openExternalUrl,
@@ -179,24 +180,15 @@ export function App() {
         return;
       }
       try {
-        const [snap, updatedInfo] = await Promise.all([
-          getBoxOfficeData(),
-          getLastUpdated().catch(() => null),
-        ]);
-        if (!active) return;
-        devLog(`Initial snapshot loaded: ${snap.movies.length} movies, offline=${snap.is_offline_cache}`);
-        setSnapshot(snap);
-        if (updatedInfo) setLastUpdatedInfo(updatedInfo);
-        setIsRefreshing(snap.is_syncing);
-
+        // Attach event listeners BEFORE reading snapshot so early startup refreshes are never missed.
         unlisten = await subscribeAppEvents({
           onDataUpdated: (nextSnap) => {
-            devLog(`data://updated: ${nextSnap.movies.length} movies`);
+            devLog(`data://updated: ${nextSnap.movies.length} movies, ${nextSnap.ott_releases?.length ?? 0} OTT`);
             setSnapshot(nextSnap);
             setIsRefreshing(nextSnap.is_syncing);
           },
           onSyncComplete: (nextSnap) => {
-            devLog(`sync://complete: ${nextSnap.movies.length} movies`);
+            devLog(`sync://complete: ${nextSnap.movies.length} movies, ${nextSnap.ott_releases?.length ?? 0} OTT`);
             setSnapshot(nextSnap);
             setIsRefreshing(nextSnap.is_syncing);
           },
@@ -208,6 +200,38 @@ export function App() {
           },
           onUpdateProgress: (ev) => setUpdateProgress(ev),
         });
+
+        const [snap, updatedInfo] = await Promise.all([
+          getBoxOfficeData(),
+          getLastUpdated().catch(() => null),
+        ]);
+        if (!active) return;
+        devLog(
+          `Initial snapshot loaded: ${snap.movies.length} movies, ${snap.ott_releases?.length ?? 0} OTT, offline=${snap.is_offline_cache}`
+        );
+        setSnapshot(snap);
+        if (updatedInfo) setLastUpdatedInfo(updatedInfo);
+        setIsRefreshing(snap.is_syncing);
+
+        // Always trigger a fresh live Supabase pull on launch (ignoring stale cached rows)
+        // when the startup task is not already holding the sync lock.
+        if (!snap.is_syncing) {
+          setIsRefreshing(true);
+          void syncNow()
+            .then(() => getBoxOfficeData())
+            .then((freshSnap) => {
+              if (active) setSnapshot(freshSnap);
+            })
+            .catch((err) => {
+              const uiErr = normalizeUiError(err);
+              if (uiErr.code !== "SYNC_IN_PROGRESS" && uiErr.code !== "CANCELLED") {
+                devLog("Launch live refresh failed (keeping available cache):", uiErr.message);
+              }
+            })
+            .finally(() => {
+              if (active) setIsRefreshing(false);
+            });
+        }
       } catch (err) {
         if (active) setErrorBanner(normalizeUiError(err));
       } finally {
@@ -228,6 +252,16 @@ export function App() {
     setIsRefreshing(true);
     try {
       const report = await syncNow();
+      const [freshSnap, freshOtt] = await Promise.all([
+        getBoxOfficeData().catch(() => null),
+        getOttReleases().catch(() => null),
+      ]);
+      if (freshSnap) {
+        setSnapshot({
+          ...freshSnap,
+          ott_releases: Array.isArray(freshOtt) ? freshOtt : freshSnap.ott_releases,
+        });
+      }
       if (report.error_message) {
         setErrorBanner({ code: "SYNC_PARTIAL", message: report.error_message, retryable: true });
       }
@@ -470,7 +504,9 @@ export function App() {
     const active: MovieRecord[] = [];
     const archive: MovieRecord[] = [];
     for (const m of homeFiltered) {
-      if (isActiveRelease(m, newestScrapedMs)) {
+      const ww = m.worldwide_gross_cr ?? m.india_gross_cr ?? m.india_net_cr ?? 0;
+      const isCorruptOutlier = !m.release_date && isFiniteNumber(ww) && ww > 10000;
+      if (!isCorruptOutlier && isActiveRelease(m, newestScrapedMs)) {
         active.push(m);
       } else {
         archive.push(m);

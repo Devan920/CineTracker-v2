@@ -58,7 +58,7 @@ jobs:
           SYNC_LANGUAGES: ${{ inputs.languages || 'Pan-India,Malayalam,Tamil' }}
           SCRAPE_MAX_MOVIES: "28"
           SCRAPE_CONCURRENCY: "2"
-          SCRAPE_MIN_DELAY_MS: "500"
+          SCRAPE_MIN_DELAY_MS: "700"
           RUST_LOG: info
         run: |
           echo "ENV check: SUPABASE_URL=$([ -n "${SUPABASE_URL}" ] && echo SET || echo MISSING)"

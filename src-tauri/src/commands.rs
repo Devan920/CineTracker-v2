@@ -197,7 +197,7 @@ pub async fn refresh_from_supabase(
     let sb = SupabaseClient::for_read(&state.config, whitelabel)?;
     let mut movies = sb.fetch_movies(250).await?;
 
-    let mut ott_releases = match sb.fetch_ott_releases(24).await {
+    let mut ott_releases = match sb.fetch_ott_releases(30).await {
         Ok(items) => items,
         Err(err) => {
             tracing::warn!("OTT releases read skipped: {err}");
@@ -209,6 +209,15 @@ pub async fn refresh_from_supabase(
             ott_releases = tmdb::fetch_upcoming_ott_releases(tmdb_key, 12).await;
         }
     }
+    ott_releases.sort_by(|a, b| {
+        let ad = a.expected_release_date.as_deref().unwrap_or("");
+        let bd = b.expected_release_date.as_deref().unwrap_or("");
+        let au = a.last_updated.as_deref().unwrap_or("");
+        let bu = b.last_updated.as_deref().unwrap_or("");
+        bd.cmp(ad)
+            .then_with(|| bu.cmp(au))
+            .then_with(|| a.title.cmp(&b.title))
+    });
 
     if movies.is_empty() {
         if !ott_releases.is_empty() {
@@ -288,25 +297,35 @@ pub async fn refresh_from_supabase(
     }
     let mut movies: Vec<MovieRecord> = best_by_key.into_values().collect();
     movies.sort_by(|a, b| {
-        let a_ts = chrono::DateTime::parse_from_rfc3339(&a.last_scraped_at)
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(0);
-        let b_ts = chrono::DateTime::parse_from_rfc3339(&b.last_scraped_at)
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(0);
-        let a_rel = a.release_date.as_deref().unwrap_or("");
-        let b_rel = b.release_date.as_deref().unwrap_or("");
-        let aw = a
-            .worldwide_gross_cr
-            .or(a.india_gross_cr)
-            .unwrap_or(a.india_net_cr);
-        let bw = b
-            .worldwide_gross_cr
-            .or(b.india_gross_cr)
-            .unwrap_or(b.india_net_cr);
-        b_ts.cmp(&a_ts)
-            .then_with(|| b_rel.cmp(a_rel))
-            .then_with(|| bw.total_cmp(&aw))
+        let a_corrupt = a.release_date.is_none() && a.worldwide_gross_cr.unwrap_or(0.0) > 10_000.0;
+        let b_corrupt = b.release_date.is_none() && b.worldwide_gross_cr.unwrap_or(0.0) > 10_000.0;
+        a_corrupt
+            .cmp(&b_corrupt)
+            .then_with(|| {
+                let a_ts = chrono::DateTime::parse_from_rfc3339(&a.last_scraped_at)
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or(0);
+                let b_ts = chrono::DateTime::parse_from_rfc3339(&b.last_scraped_at)
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or(0);
+                b_ts.cmp(&a_ts)
+            })
+            .then_with(|| {
+                let a_rel = a.release_date.as_deref().unwrap_or("");
+                let b_rel = b.release_date.as_deref().unwrap_or("");
+                b_rel.cmp(a_rel)
+            })
+            .then_with(|| {
+                let aw = a
+                    .worldwide_gross_cr
+                    .or(a.india_gross_cr)
+                    .unwrap_or(a.india_net_cr);
+                let bw = b
+                    .worldwide_gross_cr
+                    .or(b.india_gross_cr)
+                    .unwrap_or(b.india_net_cr);
+                bw.total_cmp(&aw)
+            })
     });
 
     let (now_utc, now_ist) = now_utc_and_ist();

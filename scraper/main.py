@@ -25,6 +25,7 @@ from config.settings import ConfigurationError, Settings, get_settings, load_sou
 from database.supabase_sync import SupabaseSync
 from enrichment.tmdb_client import TMDBClient
 from scrapers.koimoi_scraper import KoimoiScraper
+from scrapers.sacnilk_ott_scraper import scrape_sacnilk_ott_releases
 from scrapers.sacnilk_scraper import SacnilkScraper
 from scrapers.tracker_aggregator import TrackerAggregator
 from scrapers.x_tracker_scraper import XTrackerScraper
@@ -366,6 +367,20 @@ def run_pipeline(
             report.database["manual_override_locked"] = sync_stats.manual_override_locked
             report.database["daily_rows_synced"] = sync_stats.daily_rows_synced
             report.database["errors"] = sync_stats.errors
+
+            # Scrape & upsert live OTT releases directly from Sacnilk (soft-fail)
+            try:
+                _emit_progress(progress_cb, "Scraping live Sacnilk OTT releases...")
+                if not args.no_tmdb:
+                    with TMDBClient(settings=settings) as tmdb_ott:
+                        ott_items = scrape_sacnilk_ott_releases(tmdb_client=tmdb_ott)
+                else:
+                    ott_items = scrape_sacnilk_ott_releases(tmdb_client=None)
+                ott_synced = sync_engine.sync_ott_releases(ott_items)
+                report.database["ott_upserted"] = ott_synced
+                logger.info("OTT releases synced from Sacnilk: %d", ott_synced)
+            except Exception as ott_exc:
+                logger.warning("Sacnilk OTT scrape/sync skipped: %s", ott_exc)
 
         # Exit code 1 ONLY when zero movies were scraped OR Supabase upsert completely failed
         upsert_failed = (

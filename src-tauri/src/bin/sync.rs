@@ -106,6 +106,24 @@ async fn main() {
         }
     }
 
+    let mut ott_items = scraper.scrape_ott_releases().await;
+    tracing::info!(
+        "Scraped {} live OTT releases directly from Sacnilk",
+        ott_items.len()
+    );
+    if ott_items.is_empty() {
+        if let Some(tmdb_key) = cfg.tmdb_api_key.as_deref() {
+            ott_items = tmdb::fetch_upcoming_ott_releases(tmdb_key, 16).await;
+            tracing::info!(
+                "Fallback TMDB OTT discovery returned {} items",
+                ott_items.len()
+            );
+        }
+    } else if let Some(tmdb_key) = cfg.tmdb_api_key.as_deref() {
+        let enriched = tmdb::enrich_ott_releases(&mut ott_items, tmdb_key).await;
+        tracing::info!("Enriched {enriched} Sacnilk OTT releases via TMDB");
+    }
+
     if dry_run {
         tracing::info!("Dry-run enabled; skipping Supabase upsert.");
         for m in outcome.movies.iter().take(10) {
@@ -117,6 +135,16 @@ async fn main() {
                 m.india_net_cr,
                 m.day_count,
                 m.latest_occupancy_pct
+            );
+        }
+        tracing::info!("Top 10 OTT releases:");
+        for o in ott_items.iter().take(10) {
+            tracing::info!(
+                "  • {} — {} | {:?} | {:?}",
+                o.title,
+                o.platform,
+                o.expected_release_date,
+                o.language
             );
         }
     } else {
@@ -172,13 +200,10 @@ async fn main() {
         };
         sb.record_sync_run(&report).await;
 
-        if let Some(tmdb_key) = cfg.tmdb_api_key.as_deref() {
-            let ott_items = tmdb::fetch_upcoming_ott_releases(tmdb_key, 16).await;
-            if !ott_items.is_empty() {
-                match sb.sync_ott_releases(&ott_items).await {
-                    Ok(n) => tracing::info!("Synced {n} live OTT releases to Supabase"),
-                    Err(err) => tracing::warn!("OTT releases sync skipped: {err}"),
-                }
+        if !ott_items.is_empty() {
+            match sb.sync_ott_releases(&ott_items).await {
+                Ok(n) => tracing::info!("Synced {n} live Sacnilk OTT releases to Supabase"),
+                Err(err) => tracing::warn!("OTT releases sync skipped: {err}"),
             }
         }
     }

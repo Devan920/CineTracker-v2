@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -198,14 +198,19 @@ class SupabaseSync:
 
         slugs = [r.movie_slug for r in deduped]
         existing_by_slug = self._fetch_existing_rows(slugs)
-        sync_now_iso = datetime.now(timezone.utc).isoformat()
+        sync_now_dt = datetime.now(timezone.utc)
+        sync_now_iso = sync_now_dt.isoformat()
+        ist_dt = sync_now_dt.astimezone(timezone(timedelta(hours=5, minutes=30)))
+        sync_now_ist = ist_dt.strftime("%d %b %Y, %I:%M %p IST")
 
         locked_slugs: set[str] = set()
         upsert_payloads: list[dict[str, Any]] = []
         for record in deduped:
             payload = record.to_supabase_dict()
-            # Always refresh last_scraped_at to current UTC check time even if financials are unchanged
+            # Always refresh timestamps to current UTC/IST check time even if financials are unchanged
             payload["last_scraped_at"] = sync_now_iso
+            payload["last_updated"] = sync_now_iso
+            payload["last_updated_ist"] = sync_now_ist
             # White-label primary_source in persisted Supabase rows (e.g., sacnilk -> cinetracker_bo)
             payload["primary_source"] = sanitize_source_name(payload.get("primary_source"))
             # Normalize blank date strings to None for PostgreSQL DATE column compatibility
@@ -336,3 +341,43 @@ class SupabaseSync:
             stats.daily_rows_synced,
         )
         return stats
+
+    def sync_ott_releases(self, items: list[dict[str, Any]]) -> int:
+        """Upsert live Sacnilk OTT releases into `public.ott_releases` keyed on `slug`."""
+        if not items:
+            logger.info("No OTT releases to sync to Supabase.")
+            return 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        dedup: dict[str, dict[str, Any]] = {}
+        for item in items:
+            slug = str(item.get("slug") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if not slug or not title:
+                continue
+            dedup[slug] = {
+                "slug": slug,
+                "title": title,
+                "platform": str(item.get("platform") or "OTT").strip() or "OTT",
+                "expected_release_date": item.get("expected_release_date") or None,
+                "language": item.get("language") or None,
+                "genre": item.get("genre") or None,
+                "poster_url": item.get("poster_url") or None,
+                "tmdb_id": item.get("tmdb_id") or None,
+                "trailer_url": item.get("trailer_url") or None,
+                "trailer_youtube_id": item.get("trailer_youtube_id") or None,
+                "last_updated": item.get("last_updated") or now_iso,
+                "updated_at": now_iso,
+            }
+        payloads = list(dedup.values())
+        if not payloads:
+            return 0
+        self._execute_with_retry(
+            "ott_releases_upsert",
+            lambda: (
+                self.client.table("ott_releases")
+                .upsert(payloads, on_conflict="slug")
+                .execute()
+            ),
+        )
+        logger.info("Synced %d live Sacnilk OTT releases to Supabase.", len(payloads))
+        return len(payloads)

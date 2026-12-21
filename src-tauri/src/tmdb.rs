@@ -408,6 +408,92 @@ pub async fn fetch_upcoming_ott_releases(api_key: &str, limit: usize) -> Vec<Ott
     items
 }
 
+/// Enriches scraped Sacnilk OTT releases with TMDB ID, missing poster/genre, and official YouTube trailer.
+pub async fn enrich_ott_releases(items: &mut [OttRelease], api_key: &str) -> usize {
+    let key = api_key.trim();
+    if key.is_empty() || items.is_empty() {
+        return 0;
+    }
+    let Some(client) = build_tmdb_client() else {
+        return 0;
+    };
+
+    let mut enriched = 0;
+    for item in items.iter_mut() {
+        let year = item
+            .expected_release_date
+            .as_deref()
+            .and_then(|d| d.get(0..4))
+            .filter(|y| y.chars().all(|c| c.is_ascii_digit()));
+
+        let mut params: Vec<(&str, &str)> = vec![("api_key", key), ("query", item.title.trim())];
+        if let Some(yr) = year {
+            params.push(("year", yr));
+        }
+
+        let matched = match client
+            .get(format!("{TMDB_API_BASE}/search/movie"))
+            .query(&params)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r
+                .json::<TmdbDiscoverResponse>()
+                .await
+                .ok()
+                .and_then(|p| p.results.into_iter().next()),
+            _ => None,
+        };
+
+        let Some(hit) = matched else {
+            continue;
+        };
+
+        let mut changed = false;
+        if item.tmdb_id.is_none() {
+            item.tmdb_id = Some(hit.id);
+            changed = true;
+        }
+        if item.poster_url.is_none() {
+            if let Some(path) = hit.poster_path.as_deref().filter(|p| p.starts_with('/')) {
+                item.poster_url = Some(format!("{TMDB_POSTER_BASE}{path}"));
+                changed = true;
+            }
+        }
+        if item.genre.is_none() {
+            if let Some(g) = hit.genre_ids.first().copied().and_then(map_genre_id) {
+                item.genre = Some(g);
+                changed = true;
+            }
+        }
+        if item.trailer_youtube_id.is_none() {
+            if let Ok(v_resp) = client
+                .get(format!("{TMDB_API_BASE}/movie/{}/videos", hit.id))
+                .query(&[("api_key", key)])
+                .send()
+                .await
+            {
+                if v_resp.status().is_success() {
+                    if let Ok(v_payload) = v_resp.json::<TmdbVideosResponse>().await {
+                        if let Some(yt_id) =
+                            pick_official_youtube_trailer(&v_payload.results, &item.title, year)
+                        {
+                            item.trailer_url = Some(build_youtube_watch_url(&yt_id));
+                            item.trailer_youtube_id = Some(yt_id);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            enriched += 1;
+        }
+    }
+
+    enriched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

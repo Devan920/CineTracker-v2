@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Tv } from "lucide-react";
 import {
   buildTrailerSearchUrl,
   compactLanguageTag,
   getInitials,
   isBlockedTrailerText,
+  parseDateMs,
   sanitizeHttpsUrl,
 } from "../formatters";
 import { openExternalUrl } from "../tauriClient";
@@ -44,8 +45,11 @@ function getPlatformBadgeClass(platform: string): string {
   if (low.includes("zee")) {
     return "border-purple-400/35 bg-purple-500/[0.15] text-purple-200";
   }
-  if (low.includes("aha") || low.includes("manorama") || low.includes("sun nxt")) {
+  if (low.includes("aha") || low.includes("manorama") || low.includes("sun nxt") || low.includes("kable")) {
     return "border-amber-400/35 bg-amber-400/[0.14] text-amber-200";
+  }
+  if (low.includes("simply south")) {
+    return "border-emerald-400/35 bg-emerald-400/[0.14] text-emerald-200";
   }
   return "border-white/[0.14] bg-white/[0.08] text-zinc-200";
 }
@@ -126,6 +130,19 @@ function OttCard({ item }: { item: OttRelease }) {
 }
 
 export function OttReleasesSection({ releases, loading }: OttReleasesSectionProps) {
+  const sortedReleases = useMemo(() => {
+    if (!Array.isArray(releases)) return [];
+    return [...releases].sort((a, b) => {
+      const bd = parseDateMs(b?.expected_release_date);
+      const ad = parseDateMs(a?.expected_release_date);
+      if (bd !== ad) return bd - ad;
+      const bu = parseDateMs(b?.last_updated);
+      const au = parseDateMs(a?.last_updated);
+      if (bu !== au) return bu - au;
+      return String(a?.title ?? "").localeCompare(String(b?.title ?? ""));
+    });
+  }, [releases]);
+
   return (
     <section aria-label="Coming Soon OTT" className="space-y-2.5">
       <div className="flex items-center justify-between px-0.5">
@@ -133,7 +150,7 @@ export function OttReleasesSection({ releases, loading }: OttReleasesSectionProp
           Coming Soon OTT
         </h2>
         <span className="inline-flex items-center rounded-full border border-sky-400/25 bg-sky-400/[0.10] px-2.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums">
-          {releases.length > 0 ? `${releases.length} live` : "Streaming"}
+          {sortedReleases.length > 0 ? `${sortedReleases.length} live` : "Streaming"}
         </span>
       </div>
 
@@ -146,7 +163,7 @@ export function OttReleasesSection({ releases, loading }: OttReleasesSectionProp
             />
           ))}
         </div>
-      ) : releases.length === 0 ? (
+      ) : sortedReleases.length === 0 ? (
         <div className="liquid-glass-card flex items-center gap-3.5 rounded-2xl px-4 py-3.5">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-sky-400/20 bg-sky-400/[0.09] text-sky-300">
             <Tv className="h-5 w-5" />
@@ -160,7 +177,7 @@ export function OttReleasesSection({ releases, loading }: OttReleasesSectionProp
         </div>
       ) : (
         <div className="no-scrollbar flex snap-x snap-mandatory gap-3 overflow-x-auto pb-1">
-          {releases.map((item) => (
+          {sortedReleases.map((item) => (
             <OttCard key={item.slug || item.title} item={item} />
           ))}
         </div>

@@ -348,6 +348,7 @@ impl SupabaseClient {
                     "trailer_url": it.trailer_url,
                     "trailer_youtube_id": it.trailer_youtube_id,
                     "last_updated": it.last_updated.as_deref().unwrap_or(now_utc.as_str()),
+                    "updated_at": now_utc,
                 })
             })
             .collect();
