@@ -1,6 +1,6 @@
 [package]
 name = "cinetracker"
-version = "1.0.1"
+version = "1.0.5"
 description = "CineTracker-v2 — Rust & Tauri 2.0 native Android box office tracker"
 authors = ["CineTracker Engineering"]
 edition = "2021"

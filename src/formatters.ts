@@ -299,30 +299,63 @@ export function getInitials(title: string): string {
 
 const BARE_YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const YT_URL_ID_RE =
-  /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?.*?v=|embed\/|shorts\/|live\/))([A-Za-z0-9_-]{11})/i;
+  /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?.*?v=|embed\/|live\/))([A-Za-z0-9_-]{11})/i;
+
+const BLOCKED_TRAILER_RE =
+  /\b(?:sacnilk|box\s*office|boxoffice|collection|review|reaction|breakdown|explained|prediction|roast|spoof|parody|fan[\s\-]*made|fan[\s\-]*edit|status\s*edit|whatsapp\s*status|jukebox|shorts)\b|@sacnilk|\/shorts\/|#shorts/i;
+
+/** Strictly permits only valid `https://` URLs for posters, trailers, and external links. */
+export function sanitizeHttpsUrl(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isBlockedTrailerText(text: string | null | undefined): boolean {
+  const val = (text ?? "").trim();
+  if (!val) return false;
+  return BLOCKED_TRAILER_RE.test(val);
+}
 
 export function extractYoutubeVideoId(raw: string | null | undefined): string | null {
   const trimmed = (raw ?? "").trim();
-  if (!trimmed) return null;
+  if (!trimmed || isBlockedTrailerText(trimmed)) return null;
   if (BARE_YT_ID_RE.test(trimmed)) return trimmed;
   const match = YT_URL_ID_RE.exec(trimmed);
   return match ? match[1] : null;
 }
 
-export function buildTrailerSearchUrl(title: string, language: string | null | undefined): string {
+export function extractReleaseYear(releaseDate: string | null | undefined): string | null {
+  const match = /\b(19|20)\d{2}\b/.exec((releaseDate ?? "").trim());
+  return match ? match[0] : null;
+}
+
+export function buildTrailerSearchUrl(
+  title: string,
+  releaseDate?: string | null
+): string {
   const cleanTitle = title.trim().replace(/\s+/g, " ");
-  const lang = fullLanguageLabel(language).toLowerCase();
-  const suffix =
-    !lang || lang === "pan-india" || lang === "unknown"
-      ? "official trailer"
-      : `official ${lang} trailer`;
-  return `https://www.youtube.com/results?search_query=${encodeURIComponent(`${cleanTitle} ${suffix}`).replace(/%20/g, "+")}`;
+  const year = extractReleaseYear(releaseDate);
+  const query = year
+    ? `${cleanTitle} ${year} official trailer -sacnilk -collection -boxoffice -review -reaction -shorts`
+    : `${cleanTitle} official trailer -sacnilk -collection -boxoffice -review -reaction -shorts`;
+  return `https://www.youtube.com/results?search_query=${encodeURIComponent(query).replace(/%20/g, "+")}`;
 }
 
 export function resolveTrailer(movie: MovieRecord): TrailerInfo {
+  const safeStoredUrl =
+    movie.trailer_url && !isBlockedTrailerText(movie.trailer_url)
+      ? sanitizeHttpsUrl(movie.trailer_url)
+      : null;
+
   const youtubeId =
-    extractYoutubeVideoId(movie.trailer_youtube_id) ?? extractYoutubeVideoId(movie.trailer_url);
-  const searchUrl = buildTrailerSearchUrl(movie.title, movie.language);
+    extractYoutubeVideoId(movie.trailer_youtube_id) ?? extractYoutubeVideoId(safeStoredUrl);
+  const searchUrl = buildTrailerSearchUrl(movie.title, movie.release_date);
 
   if (youtubeId) {
     return {
@@ -335,15 +368,15 @@ export function resolveTrailer(movie: MovieRecord): TrailerInfo {
     };
   }
 
-  const safeDirect =
-    movie.trailer_url &&
-    (movie.trailer_url.startsWith("https://") || movie.trailer_url.startsWith("http://"))
-      ? movie.trailer_url
+  const safeYoutubeWatch =
+    safeStoredUrl &&
+    (safeStoredUrl.includes("youtube.com/watch") || safeStoredUrl.includes("youtu.be/"))
+      ? safeStoredUrl
       : null;
 
   return {
     youtube_id: null,
-    watch_url: safeDirect,
+    watch_url: safeYoutubeWatch,
     embed_url: null,
     thumbnail_url: null,
     search_url: searchUrl,

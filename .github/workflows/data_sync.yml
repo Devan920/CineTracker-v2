@@ -53,17 +53,21 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           SYNC_LANGUAGES: ${{ inputs.languages || 'Pan-India,Malayalam,Tamil' }}
           SCRAPE_MAX_MOVIES: "28"
-          SCRAPE_CONCURRENCY: "3"
-          SCRAPE_MIN_DELAY_MS: "350"
+          SCRAPE_CONCURRENCY: "2"
+          SCRAPE_MIN_DELAY_MS: "500"
           RUST_LOG: info
         run: |
+          echo "ENV check: SUPABASE_URL=$([ -n "${SUPABASE_URL}" ] && echo SET || echo MISSING)"
+          echo "ENV check: SUPABASE_SERVICE_ROLE_KEY/KEY=$([ -n "${SUPABASE_SERVICE_ROLE_KEY}" ] && echo SET || echo MISSING)"
+          echo "ENV check: TMDB_API_KEY=$([ -n "${TMDB_API_KEY}" ] && echo SET || echo MISSING)"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             cargo run --release --no-default-features --bin cinetracker-sync -- --dry-run
           else
             if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY}" ]; then
-              echo "::error::SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY secrets must be set."
+              echo "::error::SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_KEY) secrets must be set."
               exit 1
             fi
             cargo run --release --no-default-features --bin cinetracker-sync

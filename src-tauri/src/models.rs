@@ -228,11 +228,42 @@ pub struct SyncProgressEvent {
     pub percent: u8,
 }
 
+/// Live upcoming / recent digital streaming (OTT) release item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OttRelease {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub slug: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub platform: String,
+    #[serde(default)]
+    pub expected_release_date: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub poster_url: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<i64>,
+    #[serde(default)]
+    pub trailer_url: Option<String>,
+    #[serde(default)]
+    pub trailer_youtube_id: Option<String>,
+    #[serde(default)]
+    pub last_updated: Option<String>,
+}
+
 /// Persisted offline-first snapshot stored inside Android app data directory.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalCacheSnapshot {
     #[serde(default, deserialize_with = "null_to_default")]
     pub movies: Vec<MovieRecord>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub ott_releases: Vec<OttRelease>,
     #[serde(default)]
     pub last_updated: Option<String>,
     #[serde(default)]
@@ -245,6 +276,8 @@ pub struct LocalCacheSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
     pub movies: Vec<MovieRecord>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub ott_releases: Vec<OttRelease>,
     pub last_updated: Option<String>,
     pub last_updated_ist: Option<String>,
     pub last_report: Option<SyncReport>,

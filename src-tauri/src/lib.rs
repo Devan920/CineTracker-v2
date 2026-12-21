@@ -8,6 +8,7 @@ pub mod normalizer;
 pub mod scraper;
 pub mod supabase;
 pub mod tls;
+pub mod tmdb;
 pub mod updater;
 
 #[cfg(feature = "app")]
@@ -191,6 +192,7 @@ mod app_runtime {
                     cache,
                     inner: Arc::new(RwLock::new(RuntimeData {
                         movies: cached.movies,
+                        ott_releases: cached.ott_releases,
                         last_updated: cached.last_updated,
                         last_updated_ist: cached.last_updated_ist,
                         last_report: cached.last_report,
@@ -213,6 +215,7 @@ mod app_runtime {
             })
             .invoke_handler(tauri::generate_handler![
                 commands::get_box_office_data,
+                commands::get_ott_releases,
                 commands::get_last_updated,
                 commands::sync_now,
                 commands::cancel_sync,
@@ -220,6 +223,7 @@ mod app_runtime {
                 commands::download_and_install_update,
                 commands::update_settings,
                 commands::resolve_movie_trailer,
+                commands::lookup_official_trailer,
                 commands::open_external_url,
             ])
             .run(tauri::generate_context!())

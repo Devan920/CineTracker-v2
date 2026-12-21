@@ -4,7 +4,7 @@ use thiserror::Error;
 /// Domain-level errors produced by the scraper, normalizer, cache, and Supabase sync engine.
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("HTTP request failed: {0}")]
+    #[error("HTTP request failed: {}", format_reqwest_error(.0))]
     Http(#[from] reqwest::Error),
 
     #[error("URL parsing error: {0}")]
@@ -84,3 +84,23 @@ impl Serialize for AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+/// Formats reqwest errors including nested DNS/TLS/connect causes without exposing credentials.
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    let mut depth = 0;
+    while let Some(s) = source {
+        if depth >= 3 {
+            break;
+        }
+        let msg = s.to_string();
+        if !parts.last().map(|p| p == &msg).unwrap_or(false) {
+            parts.push(msg);
+        }
+        source = s.source();
+        depth += 1;
+    }
+    parts.join(" -> ")
+}

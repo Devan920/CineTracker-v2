@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "cinetracker"
-version = "1.0.1"
+version = "1.0.5"
 dependencies = [
  "chrono",
  "dotenvy",

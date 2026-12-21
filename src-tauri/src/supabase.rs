@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, PRAGMA};
 use reqwest::Client;
 use serde_json::{Map, Value};
 
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
-use crate::models::{MovieRecord, SupabaseSyncStats, SyncReport};
+use crate::models::{MovieRecord, OttRelease, SupabaseSyncStats, SyncReport};
 use crate::normalizer::{format_utc_to_ist, now_utc_and_ist, sanitize_source_name};
 use crate::tls::build_http_client;
 
@@ -55,8 +55,11 @@ const SELECT_BASE_COLUMNS: &[&str] = &[
     "variance_flag",
 ];
 
-/// Strictly public columns granted to `anon` (omits `source_urls` to comply with RLS hardening).
+/// Strictly public columns granted to `anon` on `public.movies` (omits `source_urls` for RLS hardening).
 const PUBLIC_READ_BASE_COLUMNS: &str = "id,movie_slug,title,language,original_language,release_date,tmdb_id,poster_url,backdrop_url,cast_summary,budget_cr,india_net_cr,india_gross_cr,overseas_cr,worldwide_gross_cr,verdict,day_count,daily_breakdown,primary_source,variance_flag,manual_override,last_scraped_at";
+
+/// Public-safe columns on `public.ott_releases`.
+const OTT_PUBLIC_COLUMNS: &str = "id,slug,title,platform,expected_release_date,language,genre,poster_url,tmdb_id,trailer_url,trailer_youtube_id,last_updated";
 
 pub struct SupabaseClient {
     base_url: String,
@@ -108,9 +111,14 @@ impl SupabaseClient {
     ) -> AppResult<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+        );
+        headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
 
         let client =
-            build_http_client(headers, Duration::from_secs(10), Duration::from_secs(30), 4)?;
+            build_http_client(headers, Duration::from_secs(12), Duration::from_secs(30), 4)?;
 
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -134,11 +142,13 @@ impl SupabaseClient {
 
     fn detect_missing_optional_col(body: &str) -> Option<&'static str> {
         let low = body.to_lowercase();
-        let is_missing_col = low.contains("pgrst204")
+        let is_missing_or_ungranted_col = low.contains("pgrst204")
             || low.contains("42703")
+            || low.contains("42501")
             || low.contains("does not exist")
+            || low.contains("permission denied")
             || low.contains("schema cache");
-        if !is_missing_col {
+        if !is_missing_or_ungranted_col {
             return None;
         }
         OPTIONAL_COLUMNS
@@ -147,9 +157,13 @@ impl SupabaseClient {
             .find(|col| low.contains(col))
     }
 
-    /// Fetch latest stored movies from Supabase PostgREST using public-safe columns.
+    /// Fetch latest stored movies from Supabase PostgREST using public-safe columns,
+    /// `no-store` cache headers, automatic optional-column fallback, and max 2 retries
+    /// with exponential backoff on transient network / 429 / 5xx failures.
     pub async fn fetch_movies(&self, limit: usize) -> AppResult<Vec<MovieRecord>> {
         let mut omitted: HashSet<String> = HashSet::new();
+        let max_retries: usize = 2;
+
         loop {
             let mut cols = PUBLIC_READ_BASE_COLUMNS.to_string();
             for opt in OPTIONAL_COLUMNS {
@@ -159,18 +173,47 @@ impl SupabaseClient {
                 }
             }
 
-            let resp = self
-                .auth_request(self.client.get(self.rest_url("movies")))
-                .query(&[
-                    ("select", cols.as_str()),
-                    (
-                        "order",
-                        "worldwide_gross_cr.desc.nullslast,india_net_cr.desc",
-                    ),
-                    ("limit", &limit.to_string()),
-                ])
-                .send()
-                .await?;
+            let mut attempt: usize = 0;
+            let resp = loop {
+                match self
+                    .auth_request(self.client.get(self.rest_url("movies")))
+                    .header(CACHE_CONTROL, "no-store, no-cache")
+                    .header(PRAGMA, "no-cache")
+                    .query(&[
+                        ("select", cols.as_str()),
+                        (
+                            "order",
+                            "worldwide_gross_cr.desc.nullslast,india_net_cr.desc",
+                        ),
+                        ("limit", &limit.to_string()),
+                    ])
+                    .send()
+                    .await
+                {
+                    Ok(r) => {
+                        let st = r.status();
+                        let transient =
+                            st.is_server_error() || st == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                        if transient && attempt < max_retries {
+                            let delay_ms = 400_u64 * (1_u64 << attempt);
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        break r;
+                    }
+                    Err(err) => {
+                        let retryable = err.is_timeout() || err.is_connect() || err.is_request();
+                        if retryable && attempt < max_retries {
+                            let delay_ms = 400_u64 * (1_u64 << attempt);
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        return Err(AppError::Http(err));
+                    }
+                }
+            };
 
             let status = resp.status();
             if status.is_success() {
@@ -190,6 +233,9 @@ impl SupabaseClient {
             let body = resp.text().await.unwrap_or_default();
             if let Some(missing) = Self::detect_missing_optional_col(&body) {
                 if omitted.insert(missing.to_string()) {
+                    tracing::warn!(
+                        "Omitting unavailable/ungranted column 'movies.{missing}' from read query"
+                    );
                     continue;
                 }
             }
@@ -198,6 +244,138 @@ impl SupabaseClient {
                 message: truncate_error(&body),
             });
         }
+    }
+
+    fn is_missing_table_error(status: reqwest::StatusCode, body: &str) -> bool {
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return true;
+        }
+        let low = body.to_lowercase();
+        low.contains("pgrst205")
+            || low.contains("42p01")
+            || low.contains("could not find the table")
+            || low.contains("does not exist")
+    }
+
+    /// Fetch live upcoming/recent OTT releases from `public.ott_releases`.
+    /// Returns an empty list cleanly if migration `004_ott_releases.sql` has not been applied yet.
+    pub async fn fetch_ott_releases(&self, limit: usize) -> AppResult<Vec<OttRelease>> {
+        let max_retries: usize = 2;
+        let mut attempt: usize = 0;
+
+        let resp = loop {
+            match self
+                .auth_request(self.client.get(self.rest_url("ott_releases")))
+                .header(CACHE_CONTROL, "no-store, no-cache")
+                .header(PRAGMA, "no-cache")
+                .query(&[
+                    ("select", OTT_PUBLIC_COLUMNS),
+                    ("order", "expected_release_date.desc.nullslast,title.asc"),
+                    ("limit", &limit.to_string()),
+                ])
+                .send()
+                .await
+            {
+                Ok(r) => {
+                    let st = r.status();
+                    let transient =
+                        st.is_server_error() || st == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                    if transient && attempt < max_retries {
+                        let delay_ms = 400_u64 * (1_u64 << attempt);
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    break r;
+                }
+                Err(err) => {
+                    let retryable = err.is_timeout() || err.is_connect() || err.is_request();
+                    if retryable && attempt < max_retries {
+                        let delay_ms = 400_u64 * (1_u64 << attempt);
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(AppError::Http(err));
+                }
+            }
+        };
+
+        let status = resp.status();
+        if status.is_success() {
+            let rows = resp.json::<Vec<OttRelease>>().await?;
+            return Ok(rows);
+        }
+
+        let body = resp.text().await.unwrap_or_default();
+        if Self::is_missing_table_error(status, &body) {
+            tracing::info!("Table 'public.ott_releases' unavailable yet; returning empty OTT feed");
+            return Ok(Vec::new());
+        }
+        Err(AppError::Supabase {
+            status: status.as_u16(),
+            message: truncate_error(&body),
+        })
+    }
+
+    /// Upsert live OTT releases keyed on unique `slug`. Soft-returns `Ok(0)` if the table is absent.
+    pub async fn sync_ott_releases(&self, items: &[OttRelease]) -> AppResult<usize> {
+        if !self.can_write || items.is_empty() {
+            return Ok(0);
+        }
+        let mut dedup: HashMap<&str, &OttRelease> = HashMap::new();
+        for item in items {
+            if !item.slug.trim().is_empty() && !item.title.trim().is_empty() {
+                dedup.insert(item.slug.as_str(), item);
+            }
+        }
+        let (now_utc, _) = now_utc_and_ist();
+        let payloads: Vec<Value> = dedup
+            .into_values()
+            .map(|it| {
+                serde_json::json!({
+                    "slug": it.slug,
+                    "title": it.title,
+                    "platform": it.platform,
+                    "expected_release_date": it.expected_release_date,
+                    "language": it.language,
+                    "genre": it.genre,
+                    "poster_url": it.poster_url,
+                    "tmdb_id": it.tmdb_id,
+                    "trailer_url": it.trailer_url,
+                    "trailer_youtube_id": it.trailer_youtube_id,
+                    "last_updated": it.last_updated.as_deref().unwrap_or(now_utc.as_str()),
+                })
+            })
+            .collect();
+
+        if payloads.is_empty() {
+            return Ok(0);
+        }
+
+        let resp = self
+            .auth_request(self.client.post(self.rest_url("ott_releases")))
+            .query(&[("on_conflict", "slug")])
+            .header("Prefer", "resolution=merge-duplicates,return=minimal")
+            .json(&payloads)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(payloads.len());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if Self::is_missing_table_error(status, &body) {
+            tracing::warn!(
+                "Skipping ott_releases upsert: apply supabase/migrations/004_ott_releases.sql first"
+            );
+            return Ok(0);
+        }
+        Err(AppError::Supabase {
+            status: status.as_u16(),
+            message: truncate_error(&body),
+        })
     }
 
     async fn fetch_existing_rows(
@@ -626,6 +804,11 @@ mod tests {
         assert_eq!(
             SupabaseClient::detect_missing_optional_col(err),
             Some("last_updated_ist")
+        );
+        let denied = r#"{"code":"42501","message":"permission denied for column trailer_url of relation movies"}"#;
+        assert_eq!(
+            SupabaseClient::detect_missing_optional_col(denied),
+            Some("trailer_url")
         );
         let unrelated = r#"{"code":"23505","message":"duplicate key value"}"#;
         assert_eq!(SupabaseClient::detect_missing_optional_col(unrelated), None);

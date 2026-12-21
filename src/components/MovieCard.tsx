@@ -8,6 +8,7 @@ import {
   getMovieOccupancy,
   getMovieRunDay,
   getVerdictBadge,
+  sanitizeHttpsUrl,
 } from "../formatters";
 import type { DailyCollectionEntry, MovieRecord } from "../types";
 
@@ -69,19 +70,20 @@ export function MovieCard({ movie, onSelect }: MovieCardProps) {
   const occ = getMovieOccupancy(movie, latestDay);
   const langTag = compactLanguageTag(movie.language);
   const worldwideValue = movie.worldwide_gross_cr ?? movie.india_gross_cr;
+  const safePosterUrl = sanitizeHttpsUrl(movie.poster_url);
 
   return (
     <button
       type="button"
       onClick={() => onSelect(movie)}
-      className="liquid-glass group flex w-full flex-col overflow-hidden rounded-2xl text-left transition duration-150 hover:border-white/[0.15] active:scale-[0.985] focus:outline-none focus:ring-2 focus:ring-[#10B981]/40"
+      className="liquid-glass-card group flex w-full flex-col overflow-hidden rounded-2xl text-left transition duration-150 hover:border-white/[0.15] active:scale-[0.985] focus:outline-none focus:ring-2 focus:ring-[#10B981]/40"
     >
       {/* Top Row: Poster + Title + Meta + Verdict Pill aligned right */}
       <div className="flex items-start gap-3 p-4 pb-3.5">
         <div className="relative h-[52px] w-[38px] shrink-0 overflow-hidden rounded-lg border border-white/[0.1] bg-[#1C1C21]">
-          {movie.poster_url && !imgFailed ? (
+          {safePosterUrl && !imgFailed ? (
             <img
-              src={movie.poster_url}
+              src={safePosterUrl}
               alt={movie.title}
               loading="lazy"
               onError={() => setImgFailed(true)}

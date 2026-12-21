@@ -92,13 +92,13 @@ object ApkInstaller {
     }
 
     /**
-     * Opens an http/https URL (e.g., official YouTube trailer or search) via Android's native
-     * Intent system so YouTube links open directly in the YouTube app when installed.
+     * Opens an HTTPS URL (e.g., official YouTube trailer, GitHub Releases, developer profile)
+     * via Android's native Intent system so YouTube links open directly in the YouTube app.
      */
     @JvmStatic
     fun openExternalUrl(context: Context, url: String): Boolean {
         val trimmed = url.trim()
-        if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
+        if (!trimmed.startsWith("https://")) {
             return false
         }
         return try {

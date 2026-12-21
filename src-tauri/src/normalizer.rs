@@ -49,7 +49,13 @@ static PART_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
 static TRAILING_ROMAN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(ii|iii|iv|v|vi|vii|viii|ix|x)$").unwrap());
 static YOUTUBE_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:youtu\.be/|youtube(?:-nocookie)?\.com/(?:watch\?.*?v=|embed/|shorts/|live/))([A-Za-z0-9_-]{11})").unwrap()
+    Regex::new(r"(?i)(?:youtu\.be/|youtube(?:-nocookie)?\.com/(?:watch\?.*?v=|embed/|live/))([A-Za-z0-9_-]{11})").unwrap()
+});
+static BLOCKED_TRAILER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:sacnilk|box\s*office|boxoffice|collection|review|reaction|breakdown|explained|prediction|roast|spoof|parody|fan[\s\-]*made|fan[\s\-]*edit|status\s*edit|whatsapp\s*status|jukebox|shorts)\b|@sacnilk|/shorts/|#shorts",
+    )
+    .unwrap()
 });
 static BARE_YOUTUBE_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").unwrap());
@@ -399,10 +405,16 @@ pub fn format_utc_to_ist(utc_iso: &str) -> Option<String> {
     )
 }
 
+/// Returns true when text references box-office / Sacnilk / review / reaction / shorts /
+/// fan-edit noise that must never be mistaken for an official movie trailer.
+pub fn is_blocked_trailer_text(text: &str) -> bool {
+    BLOCKED_TRAILER_RE.is_match(text)
+}
+
 /// Extract a canonical 11-character YouTube video ID from a raw ID or YouTube URL.
 pub fn extract_youtube_video_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_blocked_trailer_text(trimmed) {
         return None;
     }
     if BARE_YOUTUBE_ID_RE.is_match(trimmed) {
@@ -419,13 +431,21 @@ pub fn build_youtube_watch_url(video_id: &str) -> String {
     format!("https://www.youtube.com/watch?v={video_id}")
 }
 
-/// Build a clean YouTube search URL when an exact trailer ID isn't stored yet.
-pub fn build_youtube_search_url(title: &str, language: &str) -> String {
+/// Build a strictly filtered YouTube trailer search URL that excludes Sacnilk/box-office/review clips.
+pub fn build_youtube_search_url(title: &str, release_year: Option<&str>) -> String {
     let clean_title = collapse_ws(title);
-    let lang = language.trim().to_lowercase();
-    let query = match lang.as_str() {
-        "" | "pan-india" | "pan india" | "unknown" => format!("{clean_title} official trailer"),
-        other => format!("{clean_title} official {other} trailer"),
+    let valid_year = release_year
+        .map(str::trim)
+        .filter(|y| y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()));
+    let query = match valid_year {
+        Some(yr) => {
+            format!("{clean_title} {yr} official trailer -sacnilk -collection -boxoffice -review -reaction -shorts")
+        }
+        None => {
+            format!(
+                "{clean_title} official trailer -sacnilk -collection -boxoffice -review -reaction -shorts"
+            )
+        }
     };
     let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     format!("https://www.youtube.com/results?search_query={encoded}")
@@ -543,12 +563,26 @@ mod tests {
             None
         );
         assert_eq!(
-            build_youtube_search_url("Aadu 3", "Malayalam"),
-            "https://www.youtube.com/results?search_query=Aadu+3+official+malayalam+trailer"
+            extract_youtube_video_id("https://www.youtube.com/shorts/1234567890a"),
+            None
         );
         assert_eq!(
-            build_youtube_search_url("Kalki 2898 AD", "Pan-India"),
-            "https://www.youtube.com/results?search_query=Kalki+2898+AD+official+trailer"
+            extract_youtube_video_id("https://www.youtube.com/@sacnilk"),
+            None
         );
+        assert_eq!(
+            build_youtube_search_url("Aadu 3", Some("2026")),
+            "https://www.youtube.com/results?search_query=Aadu+3+2026+official+trailer+-sacnilk+-collection+-boxoffice+-review+-reaction+-shorts"
+        );
+        assert_eq!(
+            build_youtube_search_url("Kalki 2898 AD", None),
+            "https://www.youtube.com/results?search_query=Kalki+2898+AD+official+trailer+-sacnilk+-collection+-boxoffice+-review+-reaction+-shorts"
+        );
+        assert!(is_blocked_trailer_text(
+            "Sacnilk Box Office Collection Day 2"
+        ));
+        assert!(is_blocked_trailer_text("Fan Edit #shorts"));
+        assert!(is_blocked_trailer_text("@sacnilk update"));
+        assert!(!is_blocked_trailer_text("Official Theatrical Trailer"));
     }
 }

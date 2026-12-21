@@ -45,24 +45,36 @@
 .liquid-glass {
   background: var(--surface-glass);
   border: 1px solid var(--border-hairline);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 12px 32px rgba(0, 0, 0, 0.35);
+    0 10px 28px rgba(0, 0, 0, 0.34);
+}
+
+/* Lighter GPU-friendly glass surface for repeating scroll cards (60fps on mid-range Android) */
+.liquid-glass-card {
+  background: rgba(20, 20, 23, 0.84);
+  border: 1px solid var(--border-hairline);
+  backdrop-filter: blur(10px) saturate(125%);
+  -webkit-backdrop-filter: blur(10px) saturate(125%);
+  contain: layout style paint;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 8px 22px rgba(0, 0, 0, 0.28);
 }
 
 .liquid-glass-bar {
-  background: rgba(12, 12, 15, 0.8);
-  backdrop-filter: blur(26px) saturate(150%);
-  -webkit-backdrop-filter: blur(26px) saturate(150%);
+  background: rgba(12, 12, 15, 0.84);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
 }
 
 .liquid-glass-sheet {
-  background: rgba(17, 17, 20, 0.94);
+  background: rgba(17, 17, 20, 0.95);
   border-top: 1px solid rgba(255, 255, 255, 0.11);
-  backdrop-filter: blur(28px) saturate(150%);
-  -webkit-backdrop-filter: blur(28px) saturate(150%);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
     0 -20px 60px rgba(0, 0, 0, 0.55);
@@ -173,4 +185,38 @@
 
 .animate-sync-rail {
   animation: sync-rail 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Smooth GPU-composited infinite horizontal marquee */
+@keyframes marquee-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.marquee-track {
+  display: flex;
+  width: max-content;
+  animation: marquee-scroll var(--marquee-duration, 32s) linear infinite;
+  will-change: transform;
+}
+
+.marquee-track.is-paused,
+.marquee-viewport:hover .marquee-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marquee-viewport {
+    overflow-x: auto;
+  }
+  .marquee-track {
+    animation: none;
+  }
+  .marquee-duplicate {
+    display: none;
+  }
 }

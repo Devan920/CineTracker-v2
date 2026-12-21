@@ -101,8 +101,24 @@ export interface SyncProgressEvent {
   percent: number;
 }
 
+export interface OttRelease {
+  id?: string;
+  slug: string;
+  title: string;
+  platform: string;
+  expected_release_date: string | null;
+  language: string | null;
+  genre: string | null;
+  poster_url: string | null;
+  tmdb_id: number | null;
+  trailer_url: string | null;
+  trailer_youtube_id: string | null;
+  last_updated: string | null;
+}
+
 export interface DashboardSnapshot {
   movies: MovieRecord[];
+  ott_releases: OttRelease[];
   last_updated: string | null;
   last_updated_ist: string | null;
   last_report: SyncReport | null;

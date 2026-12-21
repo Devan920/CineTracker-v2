@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -72,9 +72,12 @@ class Settings(BaseSettings):
         populate_by_name=True,
     )
 
-    # Credentials
+    # Credentials (accepts either SUPABASE_SERVICE_ROLE_KEY or legacy SUPABASE_KEY)
     supabase_url: str | None = Field(default=None, alias="SUPABASE_URL")
-    supabase_key: str | None = Field(default=None, alias="SUPABASE_KEY")
+    supabase_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_KEY"),
+    )
     tmdb_api_key: str | None = Field(default=None, alias="TMDB_API_KEY")
 
     # Optional X (Twitter) Authenticated Cookies & Fallback Mirrors
@@ -84,8 +87,8 @@ class Settings(BaseSettings):
 
     # Retry & Resilience thresholds
     use_playwright: bool = Field(default=False, alias="USE_PLAYWRIGHT")
-    scrape_timeout_sec: int = Field(default=45, alias="SCRAPE_TIMEOUT_SEC", ge=10, le=600)
-    live_movie_limit: int = Field(default=18, alias="SCRAPE_LIVE_MOVIE_LIMIT", ge=5, le=200)
+    scrape_timeout_sec: int = Field(default=180, alias="SCRAPE_TIMEOUT_SEC", ge=10, le=600)
+    live_movie_limit: int = Field(default=28, alias="SCRAPE_LIVE_MOVIE_LIMIT", ge=5, le=200)
     retry_max_attempts: int = Field(default=3, alias="SCRAPE_MAX_RETRIES", ge=1, le=10)
     retry_base_delay_sec: float = Field(default=1.0, ge=0.2, le=30.0)
     retry_max_delay_sec: float = Field(default=8.0, ge=1.0, le=120.0)
@@ -212,7 +215,9 @@ class Settings(BaseSettings):
                     )
 
             if self._is_placeholder(self.supabase_key):
-                errors.append("SUPABASE_KEY is missing or still set to placeholder value.")
+                errors.append(
+                    "SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_KEY) is missing or still set to placeholder value."
+                )
 
         if require_tmdb and self._is_placeholder(self.tmdb_api_key):
             errors.append("TMDB_API_KEY is missing or still set to placeholder value.")

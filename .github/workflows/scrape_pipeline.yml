@@ -86,15 +86,44 @@ jobs:
           restore-keys: |
             tmdb-cache-
 
+      - name: Validate runtime environment variables
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          echo "ENV check: SUPABASE_URL=$([ -n "${SUPABASE_URL}" ] && echo SET || echo MISSING)"
+          echo "ENV check: SUPABASE_SERVICE_ROLE_KEY/KEY=$([ -n "${SUPABASE_KEY}" ] && echo SET || echo MISSING)"
+          echo "ENV check: TMDB_API_KEY=$([ -n "${TMDB_API_KEY}" ] && echo SET || echo MISSING)"
+          if [ "${{ inputs.dry_run }}" != "true" ]; then
+            missing=0
+            if [ -z "${SUPABASE_URL}" ]; then
+              echo "::error::Missing required secret: SUPABASE_URL"
+              missing=1
+            fi
+            if [ -z "${SUPABASE_KEY}" ]; then
+              echo "::error::Missing required secret: SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_KEY)"
+              missing=1
+            fi
+            if [ "${missing}" -ne 0 ]; then
+              exit 1
+            fi
+          fi
+
       - name: Execute Box Office Scrape & Sync Engine
         working-directory: ./scraper
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
           X_CT0: ${{ secrets.X_CT0 }}
           X_NITTER_INSTANCES: ${{ vars.X_NITTER_INSTANCES }}
+          USE_PLAYWRIGHT: "true"
+          SCRAPE_TIMEOUT_SEC: "180"
+          SCRAPE_LIVE_MOVIE_LIMIT: "28"
           PYTHONUNBUFFERED: "1"
         run: |
           ARGS=""

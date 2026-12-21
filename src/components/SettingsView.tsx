@@ -10,7 +10,10 @@ import {
   Smartphone,
 } from "lucide-react";
 import { REFRESH_INTERVAL_OPTIONS, TRACKED_LANGUAGES } from "../formatters";
+import { normalizeUiError, openExternalUrl } from "../tauriClient";
 import type { AppSettings, ConfigStatus, LastUpdatedInfo, UpdateInfo } from "../types";
+
+const DEVELOPER_GITHUB_REPO_URL = "https://github.com/Devan920/CineTracker-v2";
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -45,6 +48,16 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
+
+  const handleOpenGithub = async () => {
+    setLinkError(null);
+    try {
+      await openExternalUrl(DEVELOPER_GITHUB_REPO_URL);
+    } catch (err) {
+      setLinkError(normalizeUiError(err).message);
+    }
+  };
 
   useEffect(() => {
     setDraft(settings);
@@ -291,6 +304,32 @@ export function SettingsView({
               ) : null}
             </div>
           )}
+        </div>
+      </section>
+
+      {/* Developer Credits */}
+      <section>
+        <h2 className="mb-2 px-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-[#A1A1AA]">
+          Developer Credits
+        </h2>
+        <div className="liquid-glass-card divide-y divide-white/[0.06] overflow-hidden rounded-2xl">
+          <div className="px-4 py-3.5">
+            <p className="text-[11px] font-medium text-[#A1A1AA]">Developer</p>
+            <p className="mt-0.5 text-[14px] font-semibold text-[#F4F4F5]">
+              Devanarayanan V (Devu)
+            </p>
+          </div>
+          <div className="px-4 py-3.5">
+            <p className="text-[11px] font-medium text-[#A1A1AA]">GitHub Repository</p>
+            <button
+              type="button"
+              onClick={() => void handleOpenGithub()}
+              className="mt-0.5 block w-full break-all text-left text-[13px] font-medium text-emerald-300 underline decoration-emerald-300/35 underline-offset-2 transition hover:text-emerald-200"
+            >
+              https://github.com/Devan920/CineTracker-v2
+            </button>
+            {linkError && <p className="mt-1.5 text-[11px] text-rose-300">{linkError}</p>}
+          </div>
         </div>
       </section>
     </div>

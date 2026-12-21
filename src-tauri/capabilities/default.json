@@ -1,7 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for CineTracker Android mobile & local preview window",
+  "description": "Minimal least-privilege capability for CineTracker V3 Android and local preview window",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default"
+  ]
 }

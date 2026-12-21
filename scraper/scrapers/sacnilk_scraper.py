@@ -1149,33 +1149,53 @@ class SacnilkScraper(BaseScraper):
         detail_cap = (
             total_candidates
             if limit is not None
-            else (self.settings.live_movie_limit if self._deadline_mono is not None else total_candidates)
+            else min(total_candidates, self.settings.live_movie_limit)
         )
+        metrics["details_fetched"] = 0
+        metrics["listing_only_capped"] = 0
+        metrics["listing_only_budget"] = 0
+        metrics["skipped_no_figures"] = 0
+        metrics["skipped_lang_filter"] = 0
+        metrics["quicknews_enriched"] = 0
 
         for idx, item in enumerate(candidates, start=1):
-            if idx == 1 or idx % 20 == 0 or idx == total_candidates:
-                logger.info("[%s] Scraping movie %d/%d: %s", self.source_name, idx, total_candidates, item.get("title"))
+            if idx == 1 or idx % 10 == 0 or idx == total_candidates:
+                logger.info(
+                    "[%s] Processing movie %d/%d: %s (budget_left=%.1fs)",
+                    self.source_name,
+                    idx,
+                    total_candidates,
+                    item.get("title"),
+                    self._remaining_budget_sec() if self._remaining_budget_sec() is not None else -1.0,
+                )
             movie_title = item.get("title", "Unknown")
             detail_url = item.get("detail_url")
             remaining = self._remaining_budget_sec()
-            skip_detail = (
-                idx > detail_cap
-                or (remaining is not None and remaining <= 1.5)
-            )
+            capped_out = idx > detail_cap
+            budget_out = remaining is not None and remaining <= 2.5
+            skip_detail = capped_out or budget_out
             try:
                 if skip_detail:
-                    # Preserve inline listing numbers without slow detail HTTP calls when budgeted
+                    if capped_out:
+                        metrics["listing_only_capped"] += 1
+                    else:
+                        metrics["listing_only_budget"] += 1
+                    # Preserve inline listing numbers without slow detail HTTP calls when capped/budgeted
                     if (
                         float(item.get("india_net_cr") or 0.0) <= 0.0
                         and item.get("worldwide_gross_cr") is None
                         and item.get("india_gross_cr") is None
                     ):
+                        metrics["skipped_no_figures"] += 1
                         continue
                     raw_detail = dict(item)
                 else:
                     try:
                         detail_html = self.fetch_html(detail_url) if detail_url else ""
+                        if detail_html:
+                            metrics["details_fetched"] += 1
                     except TimeoutError as timeout_exc:
+                        metrics["listing_only_budget"] += 1
                         if (
                             float(item.get("india_net_cr") or 0.0) > 0.0
                             or item.get("worldwide_gross_cr") is not None
@@ -1203,7 +1223,7 @@ class SacnilkScraper(BaseScraper):
                     qn_remaining = self._remaining_budget_sec()
                     needs_quicknews = bool(
                         qn_url
-                        and (qn_remaining is None or qn_remaining > 2.0)
+                        and (qn_remaining is None or qn_remaining > 2.5)
                         and (
                             raw_detail.get("india_net_cr") in {None, 0, 0.0}
                             or not raw_detail.get("daily_breakdown")
@@ -1219,6 +1239,7 @@ class SacnilkScraper(BaseScraper):
                                 fallback_year=raw_detail.get("release_year"),
                             )
                             raw_detail = self._merge_quicknews_into_detail(raw_detail, qn_parsed, qn_url)
+                            metrics["quicknews_enriched"] += 1
                         except Exception as qn_exc:
                             logger.debug("[%s] Quicknews enrichment skipped for '%s': %s", self.source_name, movie_title, qn_exc)
 
@@ -1229,6 +1250,7 @@ class SacnilkScraper(BaseScraper):
                     and raw_detail.get("india_gross_cr") is None
                     and not raw_detail.get("daily_breakdown")
                 ):
+                    metrics["skipped_no_figures"] += 1
                     continue
 
                 # Regional language filter safeguard after full Key Details language detection
@@ -1236,6 +1258,7 @@ class SacnilkScraper(BaseScraper):
                     req_lang_lower not in {"all", "pan-india"}
                     and str(raw_detail.get("language") or "").lower() != req_lang_lower
                 ):
+                    metrics["skipped_lang_filter"] += 1
                     continue
 
                 normalized = self.normalize(raw_detail)
@@ -1261,6 +1284,21 @@ class SacnilkScraper(BaseScraper):
                     }
                 )
 
+        logger.info(
+            "[%s] Detail summary: discovered=%d, movies_scraped=%d, details_fetched=%d, "
+            "listing_only_capped=%d, listing_only_budget=%d, skipped_no_figures=%d, "
+            "skipped_lang_filter=%d, quicknews_enriched=%d, errors=%d",
+            self.source_name,
+            total_candidates,
+            metrics["movies_scraped"],
+            metrics["details_fetched"],
+            metrics["listing_only_capped"],
+            metrics["listing_only_budget"],
+            metrics["skipped_no_figures"],
+            metrics["skipped_lang_filter"],
+            metrics["quicknews_enriched"],
+            metrics["movie_errors"],
+        )
         return results, metrics, error_events
 
     def normalize(self, raw_record: dict[str, Any]) -> RawScrapedMovie:

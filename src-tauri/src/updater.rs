@@ -726,8 +726,8 @@ fn trigger_android_installer(_apk_path: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Opens an `http://` or `https://` URL via the Android native Intent system so YouTube
-/// trailers open directly in the YouTube app (or system browser fallback).
+/// Opens a strictly validated `https://` URL via the Android native Intent system so YouTube
+/// trailers and GitHub links open directly in their native app or browser.
 #[cfg(target_os = "android")]
 pub fn open_external_url(url: &str) -> AppResult<()> {
     use std::mem::ManuallyDrop;
@@ -736,9 +736,11 @@ pub fn open_external_url(url: &str) -> AppResult<()> {
     use jni::JavaVM;
 
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::Updater("Refused to open invalid URL".to_string()))?;
+    if parsed.scheme() != "https" {
         return Err(AppError::Updater(
-            "Refused to open non-HTTP URL".to_string(),
+            "Refused to open non-HTTPS URL".to_string(),
         ));
     }
 
@@ -803,9 +805,11 @@ pub fn open_external_url(url: &str) -> AppResult<()> {
 #[cfg(not(target_os = "android"))]
 pub fn open_external_url(url: &str) -> AppResult<()> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::Updater("Refused to open invalid URL".to_string()))?;
+    if parsed.scheme() != "https" {
         return Err(AppError::Updater(
-            "Refused to open non-HTTP URL".to_string(),
+            "Refused to open non-HTTPS URL".to_string(),
         ));
     }
     Ok(())

@@ -18,9 +18,9 @@ use crate::error::{AppError, AppResult};
 use crate::models::{DailyCollectionEntry, MovieRecord};
 use crate::normalizer::{
     build_youtube_watch_url, canonical_slug, collapse_ws, extract_youtube_video_id,
-    humanize_movie_slug, normalize_verdict, now_utc_and_ist, parse_date_flexible,
-    parse_inr_to_crores, parse_int, parse_occupancy, parse_percentage, round_to,
-    sanitize_source_name, title_case,
+    humanize_movie_slug, is_blocked_trailer_text, normalize_verdict, now_utc_and_ist,
+    parse_date_flexible, parse_inr_to_crores, parse_int, parse_occupancy, parse_percentage,
+    round_to, sanitize_source_name, title_case,
 };
 use crate::tls::build_http_client;
 
@@ -1513,6 +1513,8 @@ fn extract_poster_url(doc: &Html, base_url: &str) -> Option<String> {
     None
 }
 
+/// Only extracts genuine movie trailers from HTML, explicitly rejecting Sacnilk box-office,
+/// collection, review, and reaction embeds that Sacnilk pages routinely show.
 fn extract_trailer_from_html(doc: &Html) -> (Option<String>, Option<String>) {
     for el in doc.select(&SEL_YOUTUBE_EMBED) {
         let val = el.value();
@@ -1520,11 +1522,27 @@ fn extract_trailer_from_html(doc: &Html) -> (Option<String>, Option<String>) {
             .attr("src")
             .or_else(|| val.attr("data-src"))
             .or_else(|| val.attr("href"));
-        if let Some(raw) = candidate {
-            if let Some(video_id) = extract_youtube_video_id(raw) {
-                let watch_url = build_youtube_watch_url(&video_id);
-                return (Some(video_id), Some(watch_url));
-            }
+        let Some(raw) = candidate else {
+            continue;
+        };
+
+        let meta_text = format!(
+            "{} {} {} {}",
+            raw,
+            val.attr("title").unwrap_or(""),
+            val.attr("aria-label").unwrap_or(""),
+            text_of(el)
+        );
+        if is_blocked_trailer_text(&meta_text) {
+            continue;
+        }
+        // Require explicit "trailer" label so unrelated embedded videos are never picked up.
+        if !meta_text.to_lowercase().contains("trailer") {
+            continue;
+        }
+        if let Some(video_id) = extract_youtube_video_id(raw) {
+            let watch_url = build_youtube_watch_url(&video_id);
+            return (Some(video_id), Some(watch_url));
         }
     }
     (None, None)
@@ -2056,7 +2074,8 @@ mod tests {
     #[test]
     fn extracts_official_youtube_trailer_when_present() {
         let html = r#"<html><body>
-            <iframe src="https://www.youtube.com/embed/AbCdEfGhI12?rel=0"></iframe>
+            <iframe title="Sacnilk Box Office Collection Analysis" src="https://www.youtube.com/embed/11111111111?rel=0"></iframe>
+            <iframe title="Official Theatrical Trailer" src="https://www.youtube.com/embed/AbCdEfGhI12?rel=0"></iframe>
         </body></html>"#;
         let doc = Html::parse_document(html);
         let (yt_id, url) = extract_trailer_from_html(&doc);
@@ -2065,5 +2084,12 @@ mod tests {
             url.as_deref(),
             Some("https://www.youtube.com/watch?v=AbCdEfGhI12")
         );
+
+        let only_sacnilk = r#"<html><body>
+            <iframe title="Day 1 Box Office Collection - Sacnilk" src="https://www.youtube.com/embed/11111111111"></iframe>
+            <iframe src="https://www.youtube.com/embed/22222222222"></iframe>
+        </body></html>"#;
+        let doc2 = Html::parse_document(only_sacnilk);
+        assert_eq!(extract_trailer_from_html(&doc2), (None, None));
     }
 }

@@ -10,8 +10,10 @@ import {
   X,
 } from "lucide-react";
 import { BrandLogo } from "./components/BrandLogo";
+import { HighestGrossingMarquee } from "./components/HighestGrossingMarquee";
 import { MovieCard } from "./components/MovieCard";
 import { MovieDetailSheet } from "./components/MovieDetailSheet";
+import { OttReleasesSection } from "./components/OttReleasesSection";
 import { SettingsView } from "./components/SettingsView";
 import { UpdateModal } from "./components/UpdateModal";
 import {
@@ -28,7 +30,10 @@ import {
 } from "./formatters";
 import {
   checkForUpdate,
+  devLog,
   downloadAndInstallUpdate,
+  fetchPreviewOttReleases,
+  fetchPreviewSupabaseMovies,
   getBoxOfficeData,
   getLastUpdated,
   isTauriRuntime,
@@ -52,6 +57,7 @@ type ActiveTab = "home" | "search" | "settings";
 
 const DEFAULT_SNAPSHOT: DashboardSnapshot = {
   movies: [],
+  ott_releases: [],
   last_updated: null,
   last_updated_ist: null,
   last_report: null,
@@ -66,7 +72,7 @@ const DEFAULT_SNAPSHOT: DashboardSnapshot = {
     supabase_read_configured: false,
     supabase_write_configured: false,
     supabase_host: null,
-    app_version: "1.0.0",
+    app_version: "1.0.5",
     platform: "browser_preview",
   },
   is_syncing: false,
@@ -139,7 +145,30 @@ export function App() {
 
     const init = async () => {
       if (!inTauri) {
-        setLoading(false);
+        try {
+          const [previewMovies, previewOtt] = await Promise.all([
+            fetchPreviewSupabaseMovies(),
+            fetchPreviewOttReleases(),
+          ]);
+          if (active && (previewMovies || previewOtt.length > 0)) {
+            setSnapshot((prev) => ({
+              ...prev,
+              movies: previewMovies ?? [],
+              ott_releases: previewOtt,
+              last_updated: new Date().toISOString(),
+              is_offline_cache: false,
+              config_status: {
+                ...prev.config_status,
+                supabase_read_configured: Boolean(previewMovies),
+              },
+            }));
+          }
+        } catch (err) {
+          devLog("Preview Supabase load failed:", err);
+          if (active) setErrorBanner(normalizeUiError(err));
+        } finally {
+          if (active) setLoading(false);
+        }
         return;
       }
       try {
@@ -148,16 +177,19 @@ export function App() {
           getLastUpdated().catch(() => null),
         ]);
         if (!active) return;
+        devLog(`Initial snapshot loaded: ${snap.movies.length} movies, offline=${snap.is_offline_cache}`);
         setSnapshot(snap);
         if (updatedInfo) setLastUpdatedInfo(updatedInfo);
         setIsRefreshing(snap.is_syncing);
 
         unlisten = await subscribeAppEvents({
           onDataUpdated: (nextSnap) => {
+            devLog(`data://updated: ${nextSnap.movies.length} movies`);
             setSnapshot(nextSnap);
             setIsRefreshing(nextSnap.is_syncing);
           },
           onSyncComplete: (nextSnap) => {
+            devLog(`sync://complete: ${nextSnap.movies.length} movies`);
             setSnapshot(nextSnap);
             setIsRefreshing(nextSnap.is_syncing);
           },
@@ -497,9 +529,22 @@ export function App() {
       <main className="mx-auto max-w-2xl space-y-4 px-4 pt-4">
         {errorBanner && (
           <div className="liquid-glass flex items-start justify-between gap-2.5 rounded-2xl border-rose-500/25 px-3.5 py-2.5 text-[12px] text-rose-200">
-            <div className="flex min-w-0 items-start gap-2">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <p className="break-words leading-snug">{errorBanner.message}</p>
+              <div className="min-w-0">
+                <p className="break-words leading-snug">{errorBanner.message}</p>
+                {errorBanner.retryable && inTauri && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRefresh()}
+                    disabled={isRefreshing}
+                    className="mt-1.5 inline-flex items-center gap-1 rounded-full border border-white/[0.14] bg-white/[0.06] px-2.5 py-0.5 text-[11px] font-semibold text-[#F4F4F5] hover:bg-white/[0.1] disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${isRefreshing ? "animate-spin" : ""}`} />
+                    Retry
+                  </button>
+                )}
+              </div>
             </div>
             <button
               type="button"
@@ -529,6 +574,20 @@ export function App() {
                 </span>
               )}
             </section>
+
+            {/* Live Highest Grossing Horizontal Marquee */}
+            {uniqueMovies.length > 0 && (
+              <HighestGrossingMarquee
+                movies={uniqueMovies}
+                onSelect={(m) => setSelectedSlug(m.movie_slug)}
+              />
+            )}
+
+            {/* Coming Soon OTT (Live Streaming Releases) */}
+            <OttReleasesSection
+              releases={snapshot.ott_releases ?? []}
+              loading={loading}
+            />
 
             {/* Smooth Horizontally Scrollable Language Filter Chips */}
             <div className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5">

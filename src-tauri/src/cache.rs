@@ -109,6 +109,7 @@ mod tests {
 
         let snap = LocalCacheSnapshot {
             movies: Vec::new(),
+            ott_releases: Vec::new(),
             last_updated: Some("2026-12-18T18:00:00Z".into()),
             last_updated_ist: Some("18 Dec 2026, 11:30 PM IST".into()),
             last_report: None,

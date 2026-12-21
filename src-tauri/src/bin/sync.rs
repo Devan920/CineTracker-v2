@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cinetracker_lib::config::AppConfig;
-use cinetracker_lib::models::{SupabaseSyncStats, SyncReport};
+use cinetracker_lib::models::SyncReport;
 use cinetracker_lib::normalizer::now_utc_and_ist;
 use cinetracker_lib::scraper::SacnilkScraper;
 use cinetracker_lib::supabase::SupabaseClient;
+use cinetracker_lib::tmdb;
 
 #[tokio::main]
 async fn main() {
@@ -65,7 +66,7 @@ async fn main() {
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let outcome = match scraper
+    let mut outcome = match scraper
         .scrape(
             &languages,
             cfg.scrape_max_movies,
@@ -98,9 +99,14 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let mut sync_stats = SupabaseSyncStats::default();
+    if let Some(tmdb_key) = cfg.tmdb_api_key.as_deref() {
+        let count = tmdb::enrich_missing_trailers(&mut outcome.movies, tmdb_key).await;
+        if count > 0 {
+            tracing::info!("Enriched {count} official YouTube trailers via TMDB");
+        }
+    }
+
     if dry_run {
-        sync_stats.skipped_read_only = true;
         tracing::info!("Dry-run enabled; skipping Supabase upsert.");
         for m in outcome.movies.iter().take(10) {
             tracing::info!(
@@ -121,7 +127,7 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        match sb
+        let sync_stats = match sb
             .sync_records(&outcome.movies, &|lvl, stage, msg| match lvl {
                 "error" => tracing::error!("[{stage}] {msg}"),
                 "warn" => tracing::warn!("[{stage}] {msg}"),
@@ -130,19 +136,19 @@ async fn main() {
             .await
         {
             Ok(st) => {
-                sync_stats = st;
                 tracing::info!(
                     "Supabase upsert OK: {} movies ({} locked), {} daily rows",
-                    sync_stats.upserted,
-                    sync_stats.manual_override_locked,
-                    sync_stats.daily_rows_synced
+                    st.upserted,
+                    st.manual_override_locked,
+                    st.daily_rows_synced
                 );
+                st
             }
             Err(err) => {
                 tracing::error!("Supabase upsert failed: {err}");
                 std::process::exit(1);
             }
-        }
+        };
 
         let (finished_at, finished_at_ist) = now_utc_and_ist();
         let report = SyncReport {
@@ -165,5 +171,15 @@ async fn main() {
             error_message: None,
         };
         sb.record_sync_run(&report).await;
+
+        if let Some(tmdb_key) = cfg.tmdb_api_key.as_deref() {
+            let ott_items = tmdb::fetch_upcoming_ott_releases(tmdb_key, 16).await;
+            if !ott_items.is_empty() {
+                match sb.sync_ott_releases(&ott_items).await {
+                    Ok(n) => tracing::info!("Synced {n} live OTT releases to Supabase"),
+                    Err(err) => tracing::warn!("OTT releases sync skipped: {err}"),
+                }
+            }
+        }
     }
 }

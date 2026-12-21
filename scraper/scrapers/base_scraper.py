@@ -64,7 +64,7 @@ class _TransientHttpError(RuntimeError):
 
 
 def _supported_chrome_impersonations() -> tuple[str, ...]:
-    preferred = ["chrome131", "chrome136", "chrome124", "chrome120", "chrome"]
+    preferred = ["chrome136", "chrome133a", "chrome131", "chrome124", "chrome120", "chrome"]
     try:
         available = {b.value for b in cffi_requests.BrowserType}
         filtered = [p for p in preferred if p in available]
@@ -80,6 +80,7 @@ class BaseScraper(ABC):
     """Strict interface and anti-bot resilient HTTP client for box office scrapers."""
 
     source_name: str = ""
+    soft_fail: bool = False
 
     def __init__(
         self,
@@ -286,8 +287,7 @@ class BaseScraper(ABC):
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
-                    "--single-process",
-                    "--no-zygote",
+                    "--disable-blink-features=AutomationControlled",
                 ],
             )
 
@@ -532,9 +532,11 @@ class BaseScraper(ABC):
             "listings_discovered": 0,
             "movies_scraped": 0,
             "movie_errors": 0,
+            "soft_warnings": 0,
         }
         error_events: list[dict[str, Any]] = []
         candidates_by_key: dict[str, dict[str, Any]] = {}
+        consecutive_soft_blocks = 0
 
         for cat_lang, url in category_urls:
             remaining = self._remaining_budget_sec()
@@ -549,6 +551,7 @@ class BaseScraper(ABC):
             try:
                 logger.info("[%s] Fetching %s listing: %s", self.source_name, cat_lang, url)
                 html = self.fetch_html(url)
+                consecutive_soft_blocks = 0
                 metrics["category_pages_fetched"] += 1
                 items = self.parse_listings(html, language=cat_lang, base_url=url)
                 for item in items:
@@ -566,6 +569,24 @@ class BaseScraper(ABC):
                 logger.info("[%s] Stopping listing fetch cleanly on timeout budget: %s", self.source_name, exc)
                 break
             except Exception as exc:
+                if self.soft_fail:
+                    metrics["soft_warnings"] += 1
+                    consecutive_soft_blocks += 1
+                    logger.warning(
+                        "[%s] Soft-fail on %s (%s): %s",
+                        self.source_name,
+                        cat_lang,
+                        url,
+                        exc,
+                    )
+                    if consecutive_soft_blocks >= 2 and not candidates_by_key:
+                        logger.warning(
+                            "[%s] %d consecutive blocked/failed requests; skipping remaining categories gracefully.",
+                            self.source_name,
+                            consecutive_soft_blocks,
+                        )
+                        break
+                    continue
                 metrics["movie_errors"] += 1
                 logger.error(
                     "[%s] Failed category listing %s (%s): %s",
@@ -616,6 +637,16 @@ class BaseScraper(ABC):
                 results.append(normalized)
                 metrics["movies_scraped"] += 1
             except Exception as exc:
+                if self.soft_fail:
+                    metrics["soft_warnings"] += 1
+                    logger.warning(
+                        "[%s] Soft-fail on movie '%s' (%s): %s",
+                        self.source_name,
+                        movie_title,
+                        detail_url or item.get("source_url"),
+                        exc,
+                    )
+                    continue
                 metrics["movie_errors"] += 1
                 logger.exception(
                     "[%s] Isolated parse failure for '%s' (%s): %s",

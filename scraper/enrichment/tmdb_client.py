@@ -28,12 +28,26 @@ TMDB_BACKDROP_BASE = "https://image.tmdb.org/t/p/w1280"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 YOUTUBE_SEARCH_URL = "https://www.youtube.com/results"
 
-_YT_RENDERER_RE = re.compile(
-    r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"([^"\\]*(?:\\.[^"\\]*)*)"',
-    re.DOTALL,
+_YT_VIDEO_BLOCK_START_RE = re.compile(r'"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"')
+_YT_TITLE_RE = re.compile(r'"title":\{"runs":\[\{"text":"([^"\\]*(?:\\.[^"\\]*)*)"')
+_YT_OWNER_RE = re.compile(
+    r'"(?:ownerText|longBylineText|shortBylineText)":\{"runs":\[\{"text":"([^"\\]*(?:\\.[^"\\]*)*)"'
 )
+_YT_HANDLE_RE = re.compile(r'"canonicalBaseUrl":"([^"\\]+)"')
+_YT_SHORTS_URL_RE = re.compile(r'"url":"/shorts/')
 _YT_SKIP_TITLE_RE = re.compile(
-    r"\b(?:reaction|review|explained|breakdown|roast|spoof|parody|fan[\s\-]*made|concept|interview|box\s*office|full\s*movie|making|jukebox)\b",
+    r"\b(?:sacnilk|reaction|review|explained|breakdown|prediction|roast|spoof|parody|"
+    r"fan[\s\-]*made|fan[\s\-]*edit|status\s*edit|whatsapp\s*status|concept|interview|"
+    r"box\s*office|boxoffice|collection|full\s*movie|making|jukebox|shorts)\b|"
+    r"@sacnilk|/shorts/|#shorts",
+    re.IGNORECASE,
+)
+_YT_OFFICIAL_CHANNEL_RE = re.compile(
+    r"\b(?:official|studios?|productions?|films?|pictures?|entertainment|music|t[\s\-]?series|"
+    r"sony\s*music|think\s*music|saregama|zee\s*(?:music|studios)|yrf|yash\s*raj|dharma|"
+    r"hombale|mythri|lyca|sun\s*tv|sun\s*nxt|red\s*giant|aashirvad|wayfarer|prithviraj|"
+    r"ags|raj\s*kamal|2d\s*entertainment|seven\s*screen|geetha\s*arts|aditya\s*music|"
+    r"junglee\s*music|muzik247|lahari|netflix|prime\s*video|hotstar|jiohotstar)\b",
     re.IGNORECASE,
 )
 
@@ -271,8 +285,20 @@ class TMDBClient:
         merged = {"api_key": self.api_key, **params}
         response = self._client.get(path, params=merged)
         if response.status_code in {429, 500, 502, 503, 504}:
+            logger.warning(
+                "TMDB transient HTTP %d on %s — retrying",
+                response.status_code,
+                path,
+            )
             raise _TMDBTransientError(
                 f"TMDB transient HTTP {response.status_code} on {path}"
+            )
+        if response.status_code >= 400:
+            logger.warning(
+                "TMDB API error HTTP %d on %s: %s",
+                response.status_code,
+                path,
+                (response.text or "")[:200],
             )
         response.raise_for_status()
         return response.json()
@@ -465,7 +491,7 @@ class TMDBClient:
 
     @staticmethod
     def _extract_best_youtube_trailer(videos_payload: dict[str, Any] | None) -> str | None:
-        """Select official YouTube Trailer key from TMDB /videos payload."""
+        """Select official YouTube Trailer key from TMDB /videos payload, rejecting Sacnilk/noise."""
         results = (videos_payload or {}).get("results") or []
         trailers = [
             v
@@ -473,12 +499,53 @@ class TMDBClient:
             if isinstance(v, dict)
             and str(v.get("site") or "").strip().lower() == "youtube"
             and str(v.get("type") or "").strip().lower() == "trailer"
+            and not _YT_SKIP_TITLE_RE.search(str(v.get("name") or ""))
             and v.get("key")
         ]
         if not trailers:
             return None
-        trailers.sort(key=lambda v: (not bool(v.get("official")),))
+        trailers.sort(
+            key=lambda v: (
+                not bool(v.get("official")),
+                "official" not in str(v.get("name") or "").lower(),
+            )
+        )
         return str(trailers[0]["key"]).strip() or None
+
+    @staticmethod
+    def _decode_json_str(raw: str) -> str:
+        try:
+            return json.loads(f'"{raw}"')
+        except Exception:
+            return raw
+
+    @classmethod
+    def _extract_youtube_candidates(cls, html: str, limit: int = 12) -> list[tuple[str, str, str, str]]:
+        """Parse YouTube search HTML into (video_id, title, channel_name, channel_handle) tuples."""
+        matches = list(_YT_VIDEO_BLOCK_START_RE.finditer(html))
+        candidates: list[tuple[str, str, str, str]] = []
+        for idx, match in enumerate(matches):
+            if len(candidates) >= limit:
+                break
+            vid_id = match.group(1)
+            start = match.start()
+            next_start = matches[idx + 1].start() if idx + 1 < len(matches) else start + 4500
+            chunk = html[start : min(next_start, start + 4500)]
+
+            # Skip Shorts entries embedded in search results
+            if _YT_SHORTS_URL_RE.search(chunk):
+                continue
+
+            title_m = _YT_TITLE_RE.search(chunk)
+            if not title_m:
+                continue
+            title = cls._decode_json_str(title_m.group(1))
+            owner_m = _YT_OWNER_RE.search(chunk)
+            owner = cls._decode_json_str(owner_m.group(1)) if owner_m else ""
+            handle_m = _YT_HANDLE_RE.search(chunk)
+            handle = cls._decode_json_str(handle_m.group(1)) if handle_m else ""
+            candidates.append((vid_id, title, owner, handle))
+        return candidates
 
     def _score_youtube_result(
         self,
@@ -486,13 +553,18 @@ class TMDBClient:
         clean_title: str,
         raw_video_title: str,
         release_year: int | None,
+        channel_name: str = "",
+        channel_handle: str = "",
     ) -> float:
-        try:
-            video_title = json.loads(f'"{raw_video_title}"')
-        except Exception:
-            video_title = raw_video_title
+        video_title = self._decode_json_str(raw_video_title)
+        owner = self._decode_json_str(channel_name)
+        handle = self._decode_json_str(channel_handle)
 
-        if not video_title or _YT_SKIP_TITLE_RE.search(video_title):
+        # Strictly block Sacnilk and non-trailer noise across title, channel name, and handle.
+        combined_meta = f"{video_title} {owner} {handle}".lower()
+        if not video_title or "sacnilk" in combined_meta:
+            return 0.0
+        if _YT_SKIP_TITLE_RE.search(video_title) or _YT_SKIP_TITLE_RE.search(owner):
             return 0.0
 
         low = video_title.lower()
@@ -505,18 +577,26 @@ class TMDBClient:
         # Ensure every significant title token (or high fuzzy match) appears in the YouTube result title
         token_hits = sum(1 for tok in clean_tokens if tok in vid_norm.split() or tok in vid_norm)
         token_coverage = (token_hits / len(clean_tokens)) if clean_tokens else 0.0
-        if token_coverage < 0.7:
+        if token_coverage < 0.75:
             return 0.0
 
-        score = token_coverage * 65.0
+        score = token_coverage * 55.0
         if "official trailer" in low:
             score += 22.0
+        elif "theatrical trailer" in low:
+            score += 18.0
         elif "trailer" in low:
-            score += 14.0
-        elif "teaser" in low:
-            score += 6.0
+            score += 12.0
+        else:
+            # Never treat plain teasers/songs/clips without "trailer" as an official trailer.
+            return 0.0
+
         if release_year and str(release_year) in low:
-            score += 6.0
+            score += 8.0
+
+        if _YT_OFFICIAL_CHANNEL_RE.search(owner) or _YT_OFFICIAL_CHANNEL_RE.search(handle):
+            score += 12.0
+
         return round(min(100.0, score), 2)
 
     def lookup_youtube_trailer(
@@ -534,14 +614,15 @@ class TMDBClient:
         if cached and self._is_cache_entry_fresh(cached):
             return cached.get("trailer_youtube_id"), True, False
 
+        exclusions = "-sacnilk -collection -boxoffice -review -reaction -shorts"
         yr_part = f" {release_year}" if release_year else ""
         lang_clean = (language or "").strip()
         queries: list[str] = []
         if lang_clean and lang_clean.lower() not in {"pan-india", "english", "all"}:
-            queries.append(f"{primary_clean} {lang_clean}{yr_part} Official Trailer")
-        queries.append(f"{primary_clean}{yr_part} Official Trailer")
+            queries.append(f"{primary_clean} {lang_clean}{yr_part} official trailer {exclusions}")
+        queries.append(f"{primary_clean}{yr_part} official trailer {exclusions}")
         if yr_part:
-            queries.append(f"{primary_clean} Official Trailer")
+            queries.append(f"{primary_clean} official trailer {exclusions}")
 
         best_id: str | None = None
         best_score = 0.0
@@ -556,20 +637,22 @@ class TMDBClient:
                 logger.debug("YouTube search failed for '%s' (%s): %s", title, q, exc)
                 continue
 
-            for vid_id, vid_title in _YT_RENDERER_RE.findall(resp.text)[:8]:
+            for vid_id, vid_title, owner, handle in self._extract_youtube_candidates(resp.text, limit=12):
                 sc = self._score_youtube_result(
                     clean_title=primary_clean,
                     raw_video_title=vid_title,
                     release_year=release_year,
+                    channel_name=owner,
+                    channel_handle=handle,
                 )
                 if sc > best_score:
                     best_score = sc
                     best_id = vid_id
 
-            if best_id and best_score >= 78.0:
+            if best_id and best_score >= 82.0:
                 break
 
-        resolved_id = best_id if best_score >= 68.0 else None
+        resolved_id = best_id if best_score >= 70.0 else None
         self._cache[yt_key] = {
             "trailer_youtube_id": resolved_id,
             "match_score": best_score,

@@ -68,6 +68,7 @@ class KoimoiScraper(BaseScraper):
     """Scraper targeting Koimoi verdict tables and daily box office articles."""
 
     source_name = "koimoi"
+    soft_fail = True
 
     @staticmethod
     def _clean_header(text: str) -> str:

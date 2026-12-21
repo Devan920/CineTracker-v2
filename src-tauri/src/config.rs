@@ -18,6 +18,7 @@ pub struct AppConfig {
     pub supabase_url: Option<String>,
     pub supabase_anon_key: Option<String>,
     pub supabase_service_role_key: Option<String>,
+    pub tmdb_api_key: Option<String>,
     pub scrape_timeout_sec: u64,
     pub scrape_max_retries: u32,
     pub scrape_concurrency: usize,
@@ -47,9 +48,10 @@ impl AppConfig {
                 .filter(|v| !v.is_empty() && !is_placeholder(v))
         });
 
-        // Privileged write key: strictly runtime environment variable only.
+        // Privileged write key & optional TMDB key: strictly runtime environment variables only.
         let supabase_service_role_key =
             clean_env("SUPABASE_SERVICE_ROLE_KEY").or_else(|| clean_env("SUPABASE_KEY"));
+        let tmdb_api_key = clean_env("TMDB_API_KEY");
 
         let scrape_timeout_sec = env_parse_u64("SCRAPE_TIMEOUT_SEC", 25).clamp(5, 120);
         let scrape_max_retries = env_parse_u64("SCRAPE_MAX_RETRIES", 3).clamp(0, 6) as u32;
@@ -70,6 +72,7 @@ impl AppConfig {
             supabase_url: supabase_url.map(|v| v.trim_end_matches('/').to_string()),
             supabase_anon_key,
             supabase_service_role_key,
+            tmdb_api_key,
             scrape_timeout_sec,
             scrape_max_retries,
             scrape_concurrency,
@@ -102,7 +105,12 @@ impl AppConfig {
     pub fn has_supabase_url(&self) -> bool {
         self.supabase_url
             .as_deref()
-            .map(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .and_then(|raw| Url::parse(raw).ok())
+            .map(|u| {
+                u.scheme() == "https"
+                    || (u.scheme() == "http"
+                        && matches!(u.host_str(), Some("localhost") | Some("127.0.0.1")))
+            })
             .unwrap_or(false)
     }
 

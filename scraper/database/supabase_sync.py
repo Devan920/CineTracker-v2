@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from supabase import Client, create_client
 
@@ -77,6 +79,49 @@ class SupabaseSync:
         msg = str(exc).lower()
         return "trailer_youtube_id" in msg and ("42703" in msg or "pgrst204" in msg or "does not exist" in msg or "schema cache" in msg)
 
+    def _execute_with_retry(self, label: str, fn: Any) -> Any:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                return fn()
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc)
+                low = msg.lower()
+                # Do not retry schema errors or permanent auth failures.
+                if (
+                    "42703" in low
+                    or "pgrst204" in low
+                    or "does not exist" in low
+                    or "schema cache" in low
+                    or "401" in low
+                    or "403" in low
+                    or "permission denied" in low
+                ):
+                    raise
+                if attempt < 2:
+                    delay = 0.6 * (2 ** attempt)
+                    logger.warning(
+                        "Supabase %s transient failure (attempt %d/3): %s — retrying in %.1fs",
+                        label,
+                        attempt + 1,
+                        msg[:240],
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                host = urlparse(self.settings.supabase_url or "").hostname or "unknown-host"
+                logger.error(
+                    "Supabase %s failed permanently (host=%s): %s: %s",
+                    label,
+                    host,
+                    type(exc).__name__,
+                    msg[:300],
+                )
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     def _fetch_existing_rows(self, slugs: list[str]) -> dict[str, dict[str, Any]]:
         """Inspect existing movies rows in batches so manual_override locks are respected."""
         existing: dict[str, dict[str, Any]] = {}
@@ -91,11 +136,14 @@ class SupabaseSync:
                 else EXISTING_SELECT_COLUMNS_NO_TRAILER
             )
             try:
-                response = (
-                    self.client.table("movies")
-                    .select(cols)
-                    .in_("movie_slug", batch_slugs)
-                    .execute()
+                response = self._execute_with_retry(
+                    "fetch_existing_rows",
+                    lambda: (
+                        self.client.table("movies")
+                        .select(cols)
+                        .in_("movie_slug", batch_slugs)
+                        .execute()
+                    ),
                 )
             except Exception as exc:
                 if self._trailer_column_supported and self._is_missing_trailer_col_error(exc):
@@ -104,11 +152,14 @@ class SupabaseSync:
                         "Supabase column 'movies.trailer_youtube_id' missing; omitting trailer field until "
                         "`ALTER TABLE public.movies ADD COLUMN IF NOT EXISTS trailer_youtube_id TEXT;` is applied."
                     )
-                    response = (
-                        self.client.table("movies")
-                        .select(EXISTING_SELECT_COLUMNS_NO_TRAILER)
-                        .in_("movie_slug", batch_slugs)
-                        .execute()
+                    response = self._execute_with_retry(
+                        "fetch_existing_rows_no_trailer",
+                        lambda: (
+                            self.client.table("movies")
+                            .select(EXISTING_SELECT_COLUMNS_NO_TRAILER)
+                            .in_("movie_slug", batch_slugs)
+                            .execute()
+                        ),
                     )
                 else:
                     raise
@@ -189,10 +240,13 @@ class SupabaseSync:
 
         for batch in _chunked(upsert_payloads, batch_size):
             try:
-                response = (
-                    self.client.table("movies")
-                    .upsert(batch, on_conflict="movie_slug")
-                    .execute()
+                response = self._execute_with_retry(
+                    "movies_upsert",
+                    lambda b=batch: (
+                        self.client.table("movies")
+                        .upsert(b, on_conflict="movie_slug")
+                        .execute()
+                    ),
                 )
             except Exception as exc:
                 if self._trailer_column_supported and self._is_missing_trailer_col_error(exc):
@@ -205,12 +259,16 @@ class SupabaseSync:
                         {k: v for k, v in item.items() if k != "trailer_youtube_id"}
                         for item in batch
                     ]
-                    response = (
-                        self.client.table("movies")
-                        .upsert(stripped_batch, on_conflict="movie_slug")
-                        .execute()
+                    response = self._execute_with_retry(
+                        "movies_upsert_no_trailer",
+                        lambda sb=stripped_batch: (
+                            self.client.table("movies")
+                            .upsert(sb, on_conflict="movie_slug")
+                            .execute()
+                        ),
                     )
                 else:
+                    stats.errors += len(batch)
                     raise
             returned = getattr(response, "data", None) or []
             for row in returned:
@@ -253,10 +311,23 @@ class SupabaseSync:
                 )
 
         for batch in _chunked(daily_rows, batch_size * 2):
-            self.client.table("daily_collections").upsert(
-                batch, on_conflict="movie_id,day_number"
-            ).execute()
-            stats.daily_rows_synced += len(batch)
+            try:
+                self._execute_with_retry(
+                    "daily_collections_upsert",
+                    lambda b=batch: (
+                        self.client.table("daily_collections")
+                        .upsert(b, on_conflict="movie_id,day_number")
+                        .execute()
+                    ),
+                )
+                stats.daily_rows_synced += len(batch)
+            except Exception as exc:
+                stats.errors += len(batch)
+                logger.warning(
+                    "daily_collections batch upsert failed (%d rows skipped, movies already synced): %s",
+                    len(batch),
+                    exc,
+                )
 
         logger.info(
             "Supabase sync complete: %d movies upserted (%d manual_override locked), %d daily rows synced.",

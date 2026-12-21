@@ -18,9 +18,10 @@ import {
   getMovieRunDay,
   getVerdictBadge,
   resolveTrailer,
+  sanitizeHttpsUrl,
 } from "../formatters";
-import { normalizeUiError, openExternalUrl } from "../tauriClient";
-import type { DailyCollectionEntry, MovieRecord } from "../types";
+import { lookupOfficialTrailer, normalizeUiError, openExternalUrl } from "../tauriClient";
+import type { DailyCollectionEntry, MovieRecord, TrailerInfo } from "../types";
 
 interface MovieDetailSheetProps {
   movie: MovieRecord | null;
@@ -33,13 +34,18 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
   const [playingTrailer, setPlayingTrailer] = useState(false);
   const [trailerThumbFailed, setTrailerThumbFailed] = useState(false);
   const [trailerError, setTrailerError] = useState<string | null>(null);
+  const [tmdbTrailer, setTmdbTrailer] = useState<TrailerInfo | null>(null);
 
   const breakdown = useMemo(
     () => dedupeAndSortBreakdown(movie?.daily_breakdown),
     [movie?.daily_breakdown]
   );
 
-  const trailer = useMemo(() => (movie ? resolveTrailer(movie) : null), [movie]);
+  const baseTrailer = useMemo(() => (movie ? resolveTrailer(movie) : null), [movie]);
+  const trailer = useMemo(
+    () => (baseTrailer?.is_direct ? baseTrailer : tmdbTrailer ?? baseTrailer),
+    [baseTrailer, tmdbTrailer]
+  );
 
   useEffect(() => {
     setImgFailed(false);
@@ -47,7 +53,21 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
     setPlayingTrailer(false);
     setTrailerThumbFailed(false);
     setTrailerError(null);
+    setTmdbTrailer(null);
   }, [movie?.movie_slug]);
+
+  useEffect(() => {
+    if (!movie || baseTrailer?.is_direct) return;
+    let active = true;
+    void lookupOfficialTrailer(movie.title, movie.release_date, movie.tmdb_id).then((found) => {
+      if (active && found?.is_direct) {
+        setTmdbTrailer(found);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [movie, baseTrailer?.is_direct]);
 
   useEffect(() => {
     setImgFailed(false);
@@ -82,6 +102,7 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
   const langTag = compactLanguageTag(movie.language);
   const maxVal = Math.max(0.01, ...breakdown.map((d) => d.india_net_cr));
   const updatedLabel = movie.last_updated_ist ?? movie.last_updated ?? movie.last_scraped_at;
+  const safePosterUrl = sanitizeHttpsUrl(movie.poster_url);
 
   const handleOpenExternalTrailer = async (url: string) => {
     setTrailerError(null);
@@ -113,9 +134,9 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
         <div className="border-b border-white/[0.07] px-5 pt-3 pb-4">
           <div className="flex items-start gap-3.5">
             <div className="h-[74px] w-[52px] shrink-0 overflow-hidden rounded-xl border border-white/[0.1] bg-[#1C1C21]">
-              {movie.poster_url && !imgFailed ? (
+              {safePosterUrl && !imgFailed ? (
                 <img
-                  src={movie.poster_url}
+                  src={safePosterUrl}
                   alt={movie.title}
                   onError={() => setImgFailed(true)}
                   className="h-full w-full object-cover"
@@ -259,10 +280,10 @@ export function MovieDetailSheet({ movie, onClose }: MovieDetailSheetProps) {
                     </span>
                     <div className="min-w-0">
                       <p className="truncate text-[13px] font-semibold text-[#F4F4F5]">
-                        Search Trailer on YouTube
+                        Trailer unavailable — Search on YouTube
                       </p>
                       <p className="truncate text-[11px] text-[#A1A1AA]">
-                        Find official {fullLang === "Pan-India" ? "" : `${fullLang} `}trailer
+                        Filtered to official trailers only
                       </p>
                     </div>
                   </div>

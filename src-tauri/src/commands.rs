@@ -11,16 +11,17 @@ use crate::cache::LocalCache;
 use crate::config::AppConfig;
 use crate::error::{AppError, UiError};
 use crate::models::{
-    AppSettings, DashboardSnapshot, LastUpdatedInfo, LocalCacheSnapshot, MovieRecord,
+    AppSettings, DashboardSnapshot, LastUpdatedInfo, LocalCacheSnapshot, MovieRecord, OttRelease,
     SupabaseSyncStats, SyncLogEntry, SyncProgressEvent, SyncReport, TrailerInfo, UpdateInfo,
     UpdateProgressEvent,
 };
 use crate::normalizer::{
     build_youtube_search_url, build_youtube_watch_url, extract_youtube_video_id, format_utc_to_ist,
-    now_utc_and_ist,
+    is_blocked_trailer_text, now_utc_and_ist,
 };
 use crate::scraper::SacnilkScraper;
 use crate::supabase::SupabaseClient;
+use crate::tmdb;
 use crate::updater;
 
 const MAX_LOG_ENTRIES: usize = 200;
@@ -38,6 +39,7 @@ pub struct AppState {
 #[derive(Default)]
 pub struct RuntimeData {
     pub movies: Vec<MovieRecord>,
+    pub ott_releases: Vec<OttRelease>,
     pub last_updated: Option<String>,
     pub last_updated_ist: Option<String>,
     pub last_report: Option<SyncReport>,
@@ -88,6 +90,7 @@ impl AppState {
         let guard = self.inner.read().await;
         DashboardSnapshot {
             movies: guard.movies.clone(),
+            ott_releases: guard.ott_releases.clone(),
             last_updated: guard.last_updated.clone(),
             last_updated_ist: guard.last_updated_ist.clone(),
             last_report: guard.last_report.clone(),
@@ -114,27 +117,33 @@ impl AppState {
     async fn persist_movies(
         &self,
         movies: Vec<MovieRecord>,
+        ott_releases: Option<Vec<OttRelease>>,
         last_updated: String,
         last_updated_ist: String,
         report: Option<SyncReport>,
         offline: bool,
     ) {
-        let snap = LocalCacheSnapshot {
-            movies: movies.clone(),
-            last_updated: Some(last_updated.clone()),
-            last_updated_ist: Some(last_updated_ist.clone()),
-            last_report: report.clone(),
-        };
-        {
+        let resolved_ott = {
             let mut guard = self.inner.write().await;
-            guard.movies = movies;
-            guard.last_updated = Some(last_updated);
-            guard.last_updated_ist = Some(last_updated_ist);
-            if let Some(r) = report {
+            guard.movies = movies.clone();
+            if let Some(ott) = ott_releases {
+                guard.ott_releases = ott;
+            }
+            guard.last_updated = Some(last_updated.clone());
+            guard.last_updated_ist = Some(last_updated_ist.clone());
+            if let Some(r) = report.clone() {
                 guard.last_report = Some(r);
             }
             guard.is_offline_cache = offline;
-        }
+            guard.ott_releases.clone()
+        };
+        let snap = LocalCacheSnapshot {
+            movies,
+            ott_releases: resolved_ott,
+            last_updated: Some(last_updated),
+            last_updated_ist: Some(last_updated_ist),
+            last_report: report,
+        };
         let _ = self.cache.save_snapshot(&snap).await;
     }
 }
@@ -187,7 +196,38 @@ pub async fn refresh_from_supabase(
     let sb = SupabaseClient::for_read(&state.config, whitelabel)?;
     let mut movies = sb.fetch_movies(120).await?;
 
+    let mut ott_releases = match sb.fetch_ott_releases(24).await {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!("OTT releases read skipped: {err}");
+            Vec::new()
+        }
+    };
+    if ott_releases.is_empty() {
+        if let Some(tmdb_key) = state.config.tmdb_api_key.as_deref() {
+            ott_releases = tmdb::fetch_upcoming_ott_releases(tmdb_key, 12).await;
+        }
+    }
+
     if movies.is_empty() {
+        if !ott_releases.is_empty() {
+            let (now_utc, now_ist) = now_utc_and_ist();
+            let existing_report = state.inner.read().await.last_report.clone();
+            state
+                .persist_movies(
+                    Vec::new(),
+                    Some(ott_releases),
+                    now_utc,
+                    now_ist,
+                    existing_report,
+                    false,
+                )
+                .await;
+            if emit_events {
+                let snapshot = state.snapshot().await;
+                let _ = app.emit("data://updated", &snapshot);
+            }
+        }
         state
             .push_log(
                 app,
@@ -239,7 +279,14 @@ pub async fn refresh_from_supabase(
     let count = movies.len();
     let existing_report = state.inner.read().await.last_report.clone();
     state
-        .persist_movies(movies, newest_utc, newest_ist, existing_report, false)
+        .persist_movies(
+            movies,
+            Some(ott_releases),
+            newest_utc,
+            newest_ist,
+            existing_report,
+            false,
+        )
         .await;
 
     state
@@ -494,6 +541,7 @@ pub async fn execute_sync(
             state
                 .persist_movies(
                     outcome.movies,
+                    None,
                     finished_at,
                     finished_at_ist,
                     Some(report.clone()),
@@ -557,6 +605,11 @@ pub async fn execute_sync(
 #[tauri::command]
 pub async fn get_box_office_data(state: State<'_, AppState>) -> Result<DashboardSnapshot, UiError> {
     Ok(state.snapshot().await)
+}
+
+#[tauri::command]
+pub async fn get_ott_releases(state: State<'_, AppState>) -> Result<Vec<OttRelease>, UiError> {
+    Ok(state.inner.read().await.ott_releases.clone())
 }
 
 #[tauri::command]
@@ -685,16 +738,23 @@ pub async fn update_settings(
 #[tauri::command]
 pub fn resolve_movie_trailer(
     title: String,
-    language: String,
+    release_date: Option<String>,
     trailer_url: Option<String>,
     trailer_youtube_id: Option<String>,
 ) -> TrailerInfo {
+    let safe_url = trailer_url
+        .as_deref()
+        .filter(|u| u.starts_with("https://") && !is_blocked_trailer_text(u));
     let youtube_id = trailer_youtube_id
         .as_deref()
         .and_then(extract_youtube_video_id)
-        .or_else(|| trailer_url.as_deref().and_then(extract_youtube_video_id));
+        .or_else(|| safe_url.and_then(extract_youtube_video_id));
 
-    let search_url = build_youtube_search_url(&title, &language);
+    let year = release_date
+        .as_deref()
+        .and_then(|d| d.get(0..4))
+        .filter(|y| y.chars().all(|c| c.is_ascii_digit()));
+    let search_url = build_youtube_search_url(&title, year);
     if let Some(id) = youtube_id {
         TrailerInfo {
             watch_url: Some(build_youtube_watch_url(&id)),
@@ -709,14 +769,47 @@ pub fn resolve_movie_trailer(
     } else {
         TrailerInfo {
             youtube_id: None,
-            watch_url: trailer_url
-                .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+            watch_url: safe_url
+                .filter(|u| u.contains("youtube.com/watch") || u.contains("youtu.be/"))
+                .map(String::from),
             embed_url: None,
             thumbnail_url: None,
             search_url,
             is_direct: false,
         }
     }
+}
+
+/// Optional async TMDB `/videos` lookup for official YouTube trailers when `TMDB_API_KEY`
+/// is provided via runtime environment variables (never hardcoded into the client).
+#[tauri::command]
+pub async fn lookup_official_trailer(
+    state: State<'_, AppState>,
+    title: String,
+    release_date: Option<String>,
+    tmdb_id: Option<i64>,
+) -> Result<Option<TrailerInfo>, UiError> {
+    let Some(api_key) = state.config.tmdb_api_key.as_deref() else {
+        return Ok(None);
+    };
+    let year = release_date
+        .as_deref()
+        .and_then(|d| d.get(0..4))
+        .filter(|y| y.chars().all(|c| c.is_ascii_digit()));
+    let Some(id) = tmdb::fetch_official_trailer_id(api_key, tmdb_id, &title, year).await else {
+        return Ok(None);
+    };
+    let search_url = build_youtube_search_url(&title, year);
+    Ok(Some(TrailerInfo {
+        watch_url: Some(build_youtube_watch_url(&id)),
+        embed_url: Some(format!(
+            "https://www.youtube-nocookie.com/embed/{id}?autoplay=1&rel=0&modestbranding=1&playsinline=1"
+        )),
+        thumbnail_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
+        youtube_id: Some(id),
+        search_url,
+        is_direct: true,
+    }))
 }
 
 #[tauri::command]

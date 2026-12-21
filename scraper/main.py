@@ -220,6 +220,16 @@ def run_pipeline(
     reconciled: list[MovieBoxOfficeRecord] = []
 
     try:
+        logger.info(
+            "Startup config: SUPABASE_URL=%s, SUPABASE_KEY=%s, TMDB_API_KEY=%s, "
+            "USE_PLAYWRIGHT=%s, SCRAPE_TIMEOUT_SEC=%s, LIVE_MOVIE_LIMIT=%d",
+            "SET" if bool(settings.supabase_url) else "MISSING",
+            "SET" if bool(settings.supabase_key) else "MISSING",
+            "SET" if settings.has_valid_tmdb_key() else "MISSING",
+            settings.use_playwright,
+            effective_timeout,
+            settings.live_movie_limit,
+        )
         if not args.dry_run:
             settings.validate_environment(require_supabase=True, require_tmdb=False)
 
@@ -239,17 +249,17 @@ def run_pipeline(
             weights[s_name] = s_cfg.priority_weight
         weights["x"] = sources_cfg.x_trackers.priority_weight
 
-        # Budget allocation so primary/secondary feeds leave >=12s under 45s cap for TMDB + Supabase
+        # Allocate generous detail enrichment time (~112s for Sacnilk under 180s budget)
+        # while reserving >= 12s tail buffer for TMDB + Supabase upsert.
         source_budget_ratios = {
-            "sacnilk": 0.40 if len(selected_sources) > 1 else 0.72,
-            "koimoi": 0.15 if len(selected_sources) > 1 else 0.72,
-            "x": 0.10 if len(selected_sources) > 1 else 0.72,
+            "sacnilk": 0.62 if len(selected_sources) > 1 else 0.78,
+            "koimoi": 0.18 if len(selected_sources) > 1 else 0.78,
+            "x": 0.08 if len(selected_sources) > 1 else 0.78,
         }
 
         async def _scrape_single_source(src_name: str) -> tuple[list[RawScrapedMovie], dict[str, int], list[dict[str, Any]]]:
-            src_budget = max(4.0, effective_timeout * source_budget_ratios.get(src_name, 0.30))
-            # Always leave >= 11s at the tail of the overall pipeline for reconcile + TMDB + Supabase upsert
-            max_allowed = max(3.0, pipeline_deadline_mono - time.monotonic() - 11.0)
+            src_budget = max(8.0, effective_timeout * source_budget_ratios.get(src_name, 0.30))
+            max_allowed = max(5.0, pipeline_deadline_mono - time.monotonic() - 18.0)
             src_timeout = min(src_budget, max_allowed)
             src_deadline = time.monotonic() + src_timeout
 
@@ -319,15 +329,21 @@ def run_pipeline(
         if not args.no_tmdb and reconciled:
             _emit_progress(progress_cb, f"Enriching {len(reconciled)} movies (TMDB & posters)...")
             enrich_deadline = min(
-                time.monotonic() + 8.0,
-                max(time.monotonic() + 2.0, pipeline_deadline_mono - 5.0),
+                time.monotonic() + 25.0,
+                max(time.monotonic() + 4.0, pipeline_deadline_mono - 12.0),
             )
-            with TMDBClient(settings=settings) as tmdb:
-                reconciled, tmdb_stats = tmdb.enrich_records(
-                    reconciled,
-                    deadline_mono=enrich_deadline,
+            try:
+                with TMDBClient(settings=settings) as tmdb:
+                    reconciled, tmdb_stats = tmdb.enrich_records(
+                        reconciled,
+                        deadline_mono=enrich_deadline,
+                    )
+                    report.enrichment = tmdb_stats
+            except Exception as tmdb_exc:
+                logger.warning(
+                    "TMDB enrichment skipped due to error (continuing with scraped records): %s",
+                    tmdb_exc,
                 )
-                report.enrichment = tmdb_stats
 
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -342,7 +358,7 @@ def run_pipeline(
             report.database["skipped_dry_run"] = len(reconciled)
             _emit_progress(progress_cb, f"Dry-run completed ({len(reconciled)} movies).")
             logger.info("Dry-run active: skipping Supabase write (%d records).", len(reconciled))
-        else:
+        elif reconciled:
             _emit_progress(progress_cb, f"Upserting {len(reconciled)} movies to Supabase...")
             sync_engine = SupabaseSync(settings=settings)
             sync_stats = sync_engine.sync_records(reconciled)
@@ -351,8 +367,13 @@ def run_pipeline(
             report.database["daily_rows_synced"] = sync_stats.daily_rows_synced
             report.database["errors"] = sync_stats.errors
 
-        # Mark failed if no movies were produced at all when errors occurred
-        if not reconciled and report.errors:
+        # Exit code 1 ONLY when zero movies were scraped OR Supabase upsert completely failed
+        upsert_failed = (
+            not args.dry_run
+            and bool(reconciled)
+            and report.database.get("upserted", 0) == 0
+        )
+        if not reconciled or upsert_failed:
             report.finalize(status="failed")
         else:
             report.finalize()
